@@ -68,7 +68,7 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
   }
 
   for (const [name, respond] of [
-    ['403 rate limit', () => new Response(JSON.stringify({ message: 'You have exceeded a secondary rate limit' }), { status: 403, headers: { 'Retry-After': '60' } })],
+    ['403 rate limit', () => new Response(JSON.stringify({ message: 'You have exceeded a secondary rate limit' }), { status: 403 })],
     ['RATE_LIMITED', () => new Response(JSON.stringify({ errors: [{ type: 'RATE_LIMITED', message: 'API rate limit exceeded' }] }), { status: 200 })],
     ['HTML page', () => new Response('<html>captive portal</html>', { status: 200 })],
   ]) {
