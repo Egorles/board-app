@@ -8,9 +8,13 @@ const COLOR_ORDER = Object.keys(OPTION_COLORS);
 const SWIPE_TRIGGER = 88;
 const PULL_TRIGGER = 70;
 const LONG_PRESS_MS = 380;
-const EDGE = 22;
+const EDGE = 10;
+const FLICK_MIN_PX = 40;
+const FLICK_SPEED = 0.5;
+const AUTOSCROLL_SPEED = 0.6;
 const TAB_SWIPE = 60;
 const RETRY_MS = 15000;
+const REQUEST_TIMEOUT_MS = 20000;
 const ALLOWED_SCOPES = ['repo', 'project'];
 
 const store = {
@@ -19,16 +23,23 @@ const store = {
   del(k) { try { localStorage.removeItem(k); } catch {} },
 };
 
-let token = store.get(LS.token);
-let project = store.get(LS.project);
-let data = store.get(LS.cache);
-let tab = store.get(LS.tab);
-let collapsed = new Set(store.get(LS.collapsed, []));
-let grouped = store.get(LS.grouped, true);
-let view = store.get(LS.view, 'status');
-let epicTab = store.get(LS.epicTab);
+const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const validData = d => isObj(d) && Array.isArray(d.items) && Array.isArray(d.statuses) && Array.isArray(d.epics) && d.items.every(isObj);
+const validQueue = q => Array.isArray(q) && q.every(op => isObj(op) && typeof op.type === 'string');
+const asString = v => (typeof v === 'string' ? v : null);
+
+let token = asString(store.get(LS.token));
+let project = isObj(store.get(LS.project)) && typeof store.get(LS.project).id === 'string' ? store.get(LS.project) : null;
+let data = validData(store.get(LS.cache)) ? store.get(LS.cache) : null;
+let tab = asString(store.get(LS.tab));
+let collapsed = new Set(Array.isArray(store.get(LS.collapsed)) ? store.get(LS.collapsed) : []);
+let grouped = store.get(LS.grouped, true) !== false;
+let view = store.get(LS.view) === 'epic' ? 'epic' : 'status';
+let epicTab = asString(store.get(LS.epicTab));
 let drag = null;
-let queue = store.get(LS.queue, []);
+let queue = validQueue(store.get(LS.queue)) ? store.get(LS.queue) : [];
+let generation = 0;
+let loadRetryTimer = null;
 let flushing = null;
 let doneWhileLoading = [];
 let netState = 'ok';
@@ -39,6 +50,11 @@ let loading = false;
 let lastLoad = 0;
 let renderedTab = null;
 let sheetOnClose = null;
+let newTaskDraft = null;
+let sheetClosedAt = 0;
+const TAP_THROUGH_MS = 350;
+let touchingRow = false;
+let renderPending = false;
 
 const $ = (s, r = document) => r.querySelector(s);
 
@@ -97,26 +113,35 @@ const retryable = e => e.kind === 'network' || e.kind === 'transient';
 
 async function gql(query, variables = {}, { optionalFields = [] } = {}) {
   let r;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS);
   try {
     r = await fetch(API, {
       method: 'POST',
       headers: { Authorization: `bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, variables }),
+      signal: abort.signal,
     });
-  } catch { throw fail('Нет связи с GitHub', 'network'); }
+  } catch { clearTimeout(timer); throw fail('Нет связи с GitHub', 'network'); }
   const scopes = r.headers.get('X-OAuth-Scopes');
   if (scopes != null) tokenScopes = scopes.split(',').map(x => x.trim()).filter(Boolean);
   if (r.status === 401) throw fail('GitHub не принял токен — возможно, он истёк', 'auth');
   if (r.status >= 500 || r.status === 429) throw fail(`GitHub временно недоступен (${r.status})`, 'transient');
-  if (!r.ok) throw fail(r.status === 403 ? 'Не хватает прав токена или исчерпан лимит запросов — попробуй позже или замени токен' : `GitHub не принял запрос (код ${r.status}) — попробуй ещё раз`, 'http');
-  const j = await r.json();
+  let j;
+  try { j = await r.json(); } catch { j = null; } finally { clearTimeout(timer); }
+  if (r.status === 403 && (r.headers.get('X-RateLimit-Remaining') === '0' || r.headers.get('Retry-After') || /rate limit/i.test(JSON.stringify(j || '')))) throw fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient');
+  if (r.status === 403) throw fail('Не хватает прав токена — замени его в настройках', 'http');
+  if (!r.ok) throw fail(`GitHub не принял запрос (код ${r.status}) — изменения отправятся позже`, 'transient');
+  if (!j) throw fail('GitHub ответил непонятно — изменения отправятся позже', 'transient');
   const errors = (j.errors || []).filter(e => !(e.type === 'NOT_FOUND' && optionalFields.includes(e.path?.at(-1))));
   if (errors.length) {
     const raw = errors.map(e => `${e.type || ''} ${e.message}`).join('; ');
-    const text = /NOT_FOUND|Could not resolve/i.test(raw) ? 'Задача не найдена на GitHub — возможно, её удалили. Обнови список'
+    if (/RATE_LIMITED|rate limit|timeout|Something went wrong/i.test(raw)) throw Object.assign(fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient'), { detail: raw });
+    const notFound = errors.some(e => e.type === 'NOT_FOUND');
+    const text = notFound ? 'Не найдено на GitHub — возможно, удалено. Обнови список'
       : /FORBIDDEN|permission|scope/i.test(raw) ? 'Не хватает прав токена — замени его в настройках'
       : 'GitHub отклонил изменение — обнови список и попробуй снова';
-    throw Object.assign(fail(text, 'gql'), { detail: raw });
+    throw Object.assign(fail(text, 'gql'), { detail: raw, notFound, path: errors[0]?.path });
   }
   return j.data;
 }
@@ -159,9 +184,25 @@ const M = {
 
 const projectsFrom = options => options.map(o => ({ id: o.id, title: o.name, color: o.color || 'GRAY', description: o.description || '' }));
 
+function scheduleLoadRetry() {
+  clearTimeout(loadRetryTimer);
+  loadRetryTimer = setTimeout(() => { loadRetryTimer = null; load(); }, RETRY_MS);
+}
+
+function showBoardProblem(message) {
+  $('#fab').hidden = true;
+  $('#tabs').replaceChildren();
+  $('#list').replaceChildren(h('div', { class: 'setup' },
+    h('h2', { text: 'Доска недоступна' }),
+    h('p', { text: message }),
+    h('button', { class: 'btn primary wide', onclick: async () => { try { await pickProject(); } catch (e) { toast(e.message); } } }, 'Выбрать доску')));
+  syncHeaderHeight();
+}
+
 async function load() {
   if (loading || !token || !project || netState === 'auth') return;
   loading = true;
+  const gen = generation;
   root.classList.add('loading');
   try {
     if (queue.length) await flush();
@@ -171,6 +212,9 @@ async function load() {
     const items = [];
     do {
       const p = (await gql(ITEMS_Q, { id: project.id, after }, { optionalFields: ['pf', 'cs'] })).node;
+      if (gen !== generation) return;
+      if (!p) throw Object.assign(fail('Доска не найдена или к ней нет доступа. Выбери другую доску.', 'board'), {});
+      if (!p.field) throw Object.assign(fail('На доске нет поля Status — добавь его в настройках доски на GitHub.', 'board'), {});
       meta ||= p;
       for (const n of p.items.nodes) {
         const c = n.content;
@@ -186,6 +230,7 @@ async function load() {
       }
       after = p.items.pageInfo.hasNextPage ? p.items.pageInfo.endCursor : null;
     } while (after);
+    if (gen !== generation) return;
     const repoId = meta.repositories.nodes[0]?.id ?? null;
     data = { title: meta.title, fieldId: meta.field.id, statuses: meta.field.options, repoId, projectFieldId: meta.pf?.id ?? null, epics: projectsFrom(meta.pf?.options || []), items };
     for (const op of [...doneWhileLoading, ...queue]) applyOp(op);
@@ -194,9 +239,11 @@ async function load() {
     setNet('ok');
     persistRender();
   } catch (e) {
-    if (retryable(e)) setNet('offline');
+    if (gen !== generation) return;
+    if (retryable(e)) { setNet('offline'); scheduleLoadRetry(); }
     else if (e.kind === 'auth') setNet('auth');
-    else toast(e.message);
+    else if (e.kind === 'board' || (e.notFound && e.path?.[0] === 'node')) { data = null; store.del(LS.cache); showBoardProblem(e.kind === 'board' ? e.message : 'Доска не найдена или к ней нет доступа. Выбери другую доску.'); }
+    else toast(e.message || 'Не удалось загрузить доску');
   } finally {
     loading = false;
     root.classList.remove('loading');
@@ -223,8 +270,16 @@ function recountSubs(it) {
 
 function syncHeaderHeight() { root.style.setProperty('--hdr', $('#top').offsetHeight + 'px'); }
 
+function flushPendingRender() {
+  if (!renderPending || touchingRow || drag) return;
+  renderPending = false;
+  render();
+}
+
 function render() {
   if (!token || !project) return renderConnect();
+  if ((touchingRow || drag) && data) { renderPending = true; return; }
+  renderPending = false;
   $('#fab').hidden = false;
   if (!data) { $('#tabs').replaceChildren(); $('#list').replaceChildren(h('div', { class: 'empty', text: 'Загрузка…' })); syncHeaderHeight(); return; }
   $('#title').textContent = data.title;
@@ -284,9 +339,9 @@ function epicTabs() {
 
 function groupSection(key, head, its, showEpic, more) {
   const isCollapsed = collapsed.has(key);
-  return h('section', { class: 'group' + (isCollapsed ? ' collapsed' : '') },
+  return h('section', { class: 'group' + (isCollapsed ? ' collapsed' : ''), 'data-key': key },
     h('div', { class: 'group-head' },
-      h('button', { class: 'gh-toggle', onclick: () => toggleGroup(key) },
+      h('button', { class: 'gh-toggle', 'aria-expanded': String(!isCollapsed), onclick: e => toggleGroup(key, e.currentTarget) },
         h('span', { class: 'chev' }, icon('chevron', 16)), ...head, h('span', { class: 'n', text: its.length })),
       more),
     isCollapsed ? null : h('div', { class: 'rows' }, its.map(it => rowEl(it, showEpic))));
@@ -310,7 +365,7 @@ function epicSections() {
   const epic = data.epics.find(e => e.id === epicTab) || { id: NO_EPIC, title: 'Без проекта' };
   const open = kids.filter(k => statusKey(k) !== doneStatus()?.id).length;
   const bar = h('div', { class: 'epic-bar' },
-    h('span', { class: 'muted', text: kids.length ? `${open} открыто · ${kids.length - open} готово` : 'Задач нет' }),
+    h('span', { class: 'muted', text: kids.length ? `${open} открыто · ${kids.length - open} готово` : '' }),
     h('button', { class: 'gh-more', 'aria-label': 'Проект: редактировать', onclick: () => openEpic(epic) }, icon('more')));
   const statuses = [...(kids.some(k => statusKey(k) === NO_STATUS) ? [{ id: NO_STATUS, name: 'Без статуса', color: null }] : []), ...data.statuses];
   const sections = statuses.map(s => {
@@ -318,6 +373,9 @@ function epicSections() {
     if (!its.length) return null;
     return groupSection('st:' + s.id, [h('span', { class: 'dot', style: `--c:${s.color ? optionColor(s.color) : 'var(--muted)'}` }), h('span', { class: 'gt', text: s.name })], its, false, null);
   }).filter(Boolean);
+  if (!kids.length) return [bar, h('div', { class: 'empty' },
+    h('p', { class: 'empty-title', text: `В «${epic.title}» пока нет задач` }),
+    h('p', { class: 'muted', text: 'Нажми «+», чтобы добавить задачу в этот проект.' }))];
   return [bar, ...sections];
 }
 
@@ -335,16 +393,16 @@ function setView(next, epicId) {
   window.scrollTo({ top: 0 });
 }
 
-function openView() {
+function openView({ back = null } = {}) {
   const opt = (label, hint, active, run) => h('button', { class: 'list-row' + (active ? ' on' : ''), role: 'menuitemradio', 'aria-checked': String(active), onclick: () => { closeSheet(); run(); } },
     h('span', { class: 'lr-title' }, label, h('span', { class: 'lr-hint', text: hint })),
     h('span', { class: 'check' }, active ? icon('check', 18) : null));
   openSheet(h('div', {},
-    h('h2', { text: 'Вид' }),
+    h('h2', { text: 'Вид списка' }),
     h('div', { class: 'list', role: 'menu' },
       opt('По статусам, с проектами', 'Вкладки — статусы, внутри группы по проектам', view === 'status' && grouped, () => { if (!grouped) toggleGrouping(); setView('status'); }),
       opt('По статусам, общим списком', 'Сквозной приоритет без деления на проекты', view === 'status' && !grouped, () => { if (grouped) toggleGrouping(); setView('status'); }),
-      opt('По проектам', 'Вкладки — проекты, внутри все задачи по статусам', view === 'epic', () => setView('epic')))));
+      opt('По проектам', 'Вкладки — проекты, внутри все задачи по статусам', view === 'epic', () => setView('epic')))), null, { back });
 }
 
 function toggleGrouping() {
@@ -388,7 +446,7 @@ function rowEl(it, showEpic) {
 }
 
 function bindRowSwipe(wrap, row, it, isDone) {
-  let x0 = 0, y0 = 0, dx = 0, axis = null, swiped = false, pressTimer = null, dragged = false;
+  let x0 = 0, y0 = 0, dx = 0, axis = null, swiped = false, pressTimer = null, dragged = false, t0 = 0;
   const cancelPress = () => { clearTimeout(pressTimer); pressTimer = null; };
   const left = wrap.querySelector('.swipe-act.left'), right = wrap.querySelector('.swipe-act.right');
   const setX = x => {
@@ -401,7 +459,8 @@ function bindRowSwipe(wrap, row, it, isDone) {
   setX(0);
   row.addEventListener('touchstart', e => {
     if (e.touches.length !== 1) return;
-    x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; dx = 0; axis = null; swiped = false; dragged = false;
+    x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; dx = 0; axis = null; swiped = false; dragged = false; t0 = performance.now();
+    touchingRow = true;
     row.classList.remove('snap');
     cancelPress();
     if (x0 < EDGE || x0 > window.innerWidth - EDGE) { axis = 'edge'; return; }
@@ -416,6 +475,7 @@ function bindRowSwipe(wrap, row, it, isDone) {
       if (Math.abs(mx) < 8 && Math.abs(my) < 8) return;
       cancelPress();
       axis = Math.abs(mx) > Math.abs(my) ? 'x' : 'y';
+      t0 = performance.now();
     }
     if (axis !== 'x') return;
     e.preventDefault();
@@ -425,24 +485,29 @@ function bindRowSwipe(wrap, row, it, isDone) {
   }, { passive: false });
   const finish = () => {
     cancelPress();
+    touchingRow = false;
     if (drag?.wrap === wrap) { endDrag(); return; }
-    if (axis !== 'x') return;
+    if (axis !== 'x') { axis = null; flushPendingRender(); return; }
     row.classList.add('snap');
-    if (dx < -SWIPE_TRIGGER) {
+    const speed = Math.abs(dx) / Math.max(1, performance.now() - t0);
+    const fired = Math.abs(dx) > SWIPE_TRIGGER || (Math.abs(dx) > FLICK_MIN_PX && speed > FLICK_SPEED);
+    if (fired && dx < 0) {
       setX(-wrap.clientWidth);
-      setTimeout(() => isDone ? reopenFromDone(it) : completeWithUndo(it), 180);
-    } else if (dx > SWIPE_TRIGGER) {
+      setTimeout(() => { isDone ? reopenFromDone(it) : completeWithUndo(it); flushPendingRender(); }, 180);
+    } else if (fired && dx > 0) {
       setX(0);
-      move(it, 'top');
-      toast('Поднято наверх');
-    } else setX(0);
+      toast(move(it, 'top') ? 'Поднято наверх' : 'Задача уже наверху');
+      flushPendingRender();
+    } else { setX(0); flushPendingRender(); }
     axis = null;
   };
   row.addEventListener('touchend', finish);
   row.addEventListener('touchcancel', () => {
     cancelPress();
+    touchingRow = false;
     if (drag?.wrap === wrap) { endDrag(true); return; }
     row.classList.add('snap'); setX(0); axis = null;
+    flushPendingRender();
   });
   row.addEventListener('contextmenu', e => e.preventDefault());
   row.addEventListener('click', e => {
@@ -471,10 +536,11 @@ function startDrag(wrap, it, y) {
 function updateDrag() {
   const d = drag;
   if (!d) return;
-  const dy = Math.max(d.minDy, Math.min(d.maxDy, d.lastY - d.y0 + window.scrollY - d.scroll0));
+  const raw = d.lastY - d.y0 + window.scrollY - d.scroll0;
+  const dy = Math.max(d.minDy, Math.min(d.maxDy, raw));
   d.wrap.style.transform = `translateY(${dy}px) scale(1.02)`;
   const center = d.mids[d.from] + dy;
-  d.to = d.mids.filter((m, i) => i !== d.from && m < center).length;
+  d.to = raw <= d.minDy ? 0 : raw >= d.maxDy ? d.wraps.length - 1 : d.mids.filter((m, i) => i !== d.from && m < center).length;
   d.wraps.forEach((w, i) => {
     if (i === d.from) return;
     const shift = d.from < d.to && i > d.from && i <= d.to ? -d.height : d.from > d.to && i >= d.to && i < d.from ? d.height : 0;
@@ -482,11 +548,16 @@ function updateDrag() {
   });
 }
 
-function autoScroll() {
-  if (!drag) return;
+function autoScroll(now = performance.now()) {
+  const d = drag;
+  if (!d) return;
+  const dt = Math.min(50, now - (d.lastFrame ?? now));
+  d.lastFrame = now;
   const top = $('#top').offsetHeight + 40, bottom = window.innerHeight - 70;
-  const step = drag.lastY < top ? -10 : drag.lastY > bottom ? 10 : 0;
-  if (step) { window.scrollBy(0, step); updateDrag(); }
+  const dir = d.lastY < top ? -1 : d.lastY > bottom ? 1 : 0;
+  const raw = d.lastY - d.y0 + window.scrollY - d.scroll0;
+  const blocked = (dir < 0 && raw <= d.minDy) || (dir > 0 && raw >= d.maxDy);
+  if (dir && !blocked && dt > 0) { window.scrollBy(0, dir * AUTOSCROLL_SPEED * dt); updateDrag(); }
   requestAnimationFrame(autoScroll);
 }
 
@@ -499,6 +570,7 @@ function endDrag(cancelled = false) {
   d.container.classList.remove('sorting');
   root.classList.remove('sorting');
   if (!cancelled && d.to !== d.from) placeAt(d.it, d.to);
+  flushPendingRender();
 }
 
 function completeWithUndo(it) {
@@ -513,10 +585,16 @@ function reopenFromDone(it) {
   toast(`Возвращено в ${target.name}`, { action: 'Отменить', onAction: () => setStatus(it, doneStatus().id) });
 }
 
-function toggleGroup(key) {
+function toggleGroup(key, headEl) {
+  const before = headEl?.getBoundingClientRect().top;
   collapsed.has(key) ? collapsed.delete(key) : collapsed.add(key);
   store.set(LS.collapsed, [...collapsed]);
   render();
+  const section = [...document.querySelectorAll('#list .group')].find(g => g.dataset.key === key);
+  if (before != null && section) {
+    const after = section.getBoundingClientRect().top;
+    if (after < before) window.scrollBy(0, after - before);
+  }
 }
 
 function renderConnect() {
@@ -563,6 +641,8 @@ async function pickProject() {
 }
 
 function chooseProject(p) {
+  if (project?.id !== p.id && queue.length && !confirm(`Есть неотправленные изменения (${queue.length}). Если сменить доску, они пропадут. Сменить?`)) { render(); return; }
+  if (project?.id !== p.id) generation++;
   if (project?.id !== p.id) { data = null; store.del(LS.cache); tab = null; renderedTab = null; collapsed = new Set(); store.del(LS.collapsed); queue = []; store.del(LS.queue); }
   project = { id: p.id, title: p.title };
   store.set(LS.project, project);
@@ -572,15 +652,19 @@ function chooseProject(p) {
 
 let sheetReturnFocus = null;
 
-function openSheet(content, onClose = null) {
+function openSheet(content, onClose = null, { back = null, name = '' } = {}) {
   if (!$('#sheetWrap').classList.contains('open')) sheetReturnFocus = document.activeElement;
   $('#toast').classList.remove('show');
+  const previousClose = sheetOnClose;
   sheetOnClose = onClose;
   const sheet = $('#sheet');
+  sheet.dataset.name = name;
   const heading = content.querySelector('h2');
   if (heading) { heading.id = 'sheetTitle'; sheet.setAttribute('aria-labelledby', 'sheetTitle'); } else sheet.removeAttribute('aria-labelledby');
   sheet.style.transform = '';
-  sheet.replaceChildren(h('div', { class: 'grab' }), content);
+  const backBtn = back ? h('button', { class: 'link-btn back-btn', onclick: () => { const cb = sheetOnClose; sheetOnClose = null; cb?.(); back(); } }, icon('chevron', 16), 'Назад') : null;
+  sheet.replaceChildren(h('div', { class: 'grab' }), ...(backBtn ? [backBtn] : []), content);
+  if (previousClose && previousClose !== onClose) previousClose();
   sheet.scrollTop = 0;
   root.classList.add('locked');
   $('#sheetWrap').classList.add('open');
@@ -592,8 +676,10 @@ function closeSheet(skipCallback = false) {
   const sheet = $('#sheet');
   sheet.classList.remove('dragging');
   sheet.style.transform = '';
-  $('#sheetWrap').style.opacity = '';
-  $('#sheetWrap').classList.remove('open');
+  const wrap = $('#sheetWrap');
+  wrap.style.opacity = '';
+  wrap.classList.remove('open');
+  sheetClosedAt = Date.now();
   root.classList.remove('locked');
   document.activeElement?.blur?.();
   if (sheetReturnFocus?.isConnected) sheetReturnFocus.focus({ preventScroll: true });
@@ -685,6 +771,8 @@ function bindViewport() {
     root.style.setProperty('--kb', kb + 'px');
     root.style.setProperty('--vvh', vv.height + 'px');
     root.classList.toggle('kb', kb > 80);
+    const field = document.activeElement;
+    if (kb > 80 && field?.matches('input,textarea') && field.closest('#sheet')) setTimeout(() => field.scrollIntoView({ block: 'center', behavior: 'smooth' }), 50);
   };
   vv.addEventListener('resize', update);
   vv.addEventListener('scroll', update);
@@ -757,7 +845,25 @@ function quickMove(it, target, label) {
   toast(label, { action: 'Отменить', onAction: () => setStatus(it, prev) });
 }
 
-const BULLET = /^\s*(?:[-*•–]|\d+[.)])\s+(.+?)\s*$/;
+const BULLET = /^\s*(?:[-*+•–]|[1-9]\d?[.)])\s+(.+?)\s*$/;
+const HR = /^\s*([-*_])(\s*\1){2,}\s*$/;
+const CHECKBOX = /^\[([ xX])\]\s+(.+)$/;
+
+function parseBullets(text) {
+  const items = [], keep = [];
+  let fenced = false;
+  for (const line of text.split('\n')) {
+    if (/^\s*(```|~~~)/.test(line)) { fenced = !fenced; keep.push(line); continue; }
+    const m = !fenced && !HR.test(line) ? line.match(BULLET) : null;
+    if (!m) { keep.push(line); continue; }
+    const box = m[1].match(CHECKBOX);
+    if (box && box[1].toLowerCase() === 'x') { keep.push(line); continue; }
+    items.push(box ? box[2].trim() : m[1]);
+  }
+  return { items, remaining: keep.join('\n').replace(/\n{3,}/g, '\n\n').trim() };
+}
+
+const oneLine = t => t.replace(/\s*\n+\s*/g, ' ').trim();
 
 function subtasksBlock(it, body) {
   const head = h('div', { class: 'field-label sub-head' });
@@ -765,7 +871,8 @@ function subtasksBlock(it, body) {
   const note = h('p', { class: 'muted small sub-note', text: 'Загрузка…' });
   const splitBtn = h('button', { class: 'btn split-btn' });
   const input = h('input', { type: 'text', name: 'subtask', placeholder: 'Добавить подзадачу…', 'aria-label': 'Новая подзадача', autocomplete: 'off', enterkeyhint: 'done', autocapitalize: 'sentences' });
-  const bullets = () => body.value.split('\n').map(l => l.match(BULLET)?.[1]).filter(Boolean);
+  const bullets = () => parseBullets(body.value).items;
+  if (!it.id) { it.subList ||= []; it.subLoaded = true; }
   let loadingSubs = !!it.id;
   let adding = false;
   const addRow = h('div', { class: 'inline-add sub-add' }, input, h('button', { class: 'btn', 'aria-label': 'Добавить подзадачу', onclick: () => add() }, icon('plus', 18)));
@@ -802,7 +909,7 @@ function subtasksBlock(it, body) {
     const items = bullets();
     if (!items.length || !confirm(`Создать ${items.length} ${plural(items.length, ['подзадачу', 'подзадачи', 'подзадач'])} из пунктов описания? Пункты уберутся из описания.`)) return;
     for (const t of items) createSubtask(it, t);
-    body.value = body.value.split('\n').filter(l => !BULLET.test(l)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    body.value = parseBullets(body.value).remaining;
     body.dispatchEvent(new Event('input'));
     toast(`Создано подзадач: ${items.length}`);
     draw();
@@ -845,6 +952,7 @@ function openTask(it) {
   const title = h('textarea', { class: 't-title', rows: '1', enterkeyhint: 'done', autocapitalize: 'sentences', 'aria-label': 'Название задачи' });
   title.value = it.title;
   title.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); title.blur(); } });
+  title.addEventListener('input', () => { if (title.value.includes('\n')) title.value = oneLine(title.value); });
   const body = h('textarea', { rows: '4', placeholder: 'Детали, ссылки, чек-лист…', autocapitalize: 'sentences', autocomplete: 'off', 'aria-label': 'Заметки' });
   body.value = it.body;
   const done = doneStatus();
@@ -883,14 +991,14 @@ function openTask(it) {
     h('div', { class: 'field-label', text: 'Заметки' }),
     body,
     h('div', { class: 'actions' },
-      h('button', { class: 'btn', onclick: () => { move(it, 'top'); toast('Поднято наверх'); } }, icon('top', 18), 'Наверх'),
-      h('button', { class: 'btn', 'aria-label': 'Выше', onclick: () => move(it, 'up') }, icon('up', 18)),
-      h('button', { class: 'btn', 'aria-label': 'Ниже', onclick: () => move(it, 'down') }, icon('down', 18)),
+      h('button', { class: 'btn', onclick: () => toast(move(it, 'top') ? 'Поднято наверх' : 'Задача уже наверху') }, icon('top', 18), 'Наверх'),
+      h('button', { class: 'btn', 'aria-label': 'Выше', onclick: () => { if (!move(it, 'up')) toast('Задача уже первая'); } }, icon('up', 18)),
+      h('button', { class: 'btn', 'aria-label': 'Ниже', onclick: () => { if (!move(it, 'down')) toast('Задача уже последняя'); } }, icon('down', 18)),
       it.url ? h('a', { class: 'btn', href: it.url, target: '_blank', rel: 'noopener' }, `#${it.number}`, icon('external', 16)) : h('span')),
     h('button', { class: 'btn danger wide delete', onclick: () => removeTask(it) }, icon('trash', 18), 'Удалить задачу')),
     () => {
-      const t = title.value.trim();
-      if (t && (t !== it.title || body.value !== it.body)) saveText(it, t, body.value);
+      const t = oneLine(title.value) || it.title;
+      if (t !== it.title || body.value !== it.body) saveText(it, t, body.value);
     });
   autoGrow(title);
   autoGrow(body);
@@ -899,6 +1007,7 @@ function openTask(it) {
 }
 
 function openNew() {
+  if (!data.repoId) { toast('К доске не привязан репозиторий — привяжи его в настройках доски на GitHub'); return; }
   const ranked = rankedEpicOptions();
   let epicId = view === 'epic' ? epicTab : ranked[0].id;
   const current = ranked.findIndex(o => o.id === epicId);
@@ -911,15 +1020,20 @@ function openNew() {
   closeAfter.checked = store.get(LS.closeAfterAdd, false);
   closeAfter.addEventListener('change', () => store.set(LS.closeAfterAdd, closeAfter.checked));
   const add = keepFocus(h('button', { class: 'btn primary add-btn' }, icon('plus', 18), 'Добавить'));
+  if (newTaskDraft) { title.value = newTaskDraft.title; body.value = newTaskDraft.body; }
   const fitTitle = autoGrow(title);
   const fitBody = autoGrow(body);
+  let submitted = false;
   const submit = () => {
-    const t = title.value.trim();
+    const t = oneLine(title.value);
     if (!t) { title.focus(); return; }
+    newTaskDraft = null;
+    submitted = true;
     store.set(LS.lastAdd, { epicId, ts: Date.now() });
     createTask({ title: t, body: body.value.trim(), epicId: epicId === NO_EPIC ? null : epicId, statusId, top: top.checked });
     toast('Добавлено');
     if (closeAfter.checked) { closeSheet(true); return; }
+    submitted = false;
     title.value = '';
     body.value = '';
     fitTitle();
@@ -927,7 +1041,8 @@ function openNew() {
     title.focus();
   };
   add.addEventListener('click', submit);
-  title.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); body.focus(); } });
+  title.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); body.focus(); } });
+  title.addEventListener('input', () => { if (title.value.includes('\n')) { title.value = oneLine(title.value); fitTitle(); } });
   const epicChips = chipGroup(ranked.map(o => ({ ...o, swatch: true })), epicId, id => { epicId = id; }, { holdFocus: true });
   const statusChips = chipGroup(statusOptions(), statusId, id => { statusId = id; }, { holdFocus: true });
   openSheet(h('div', { class: 'new-task' },
@@ -938,7 +1053,8 @@ function openNew() {
     chipLine('Статус', statusChips),
     h('div', { class: 'toggles' },
       keepFocus(h('label', { class: 'toggle' }, top, 'В начало')),
-      keepFocus(h('label', { class: 'toggle' }, closeAfter, 'Закрыть после')))));
+      keepFocus(h('label', { class: 'toggle' }, closeAfter, 'Закрыть после')))),
+    () => { if (!submitted) newTaskDraft = oneLine(title.value) || body.value.trim() ? { title: title.value, body: body.value } : null; });
   revealActiveChip(epicChips);
   revealActiveChip(statusChips);
   title.focus();
@@ -949,9 +1065,9 @@ function openSettings() {
   openSheet(h('div', {},
     h('h2', { text: 'Настройки' }),
     data ? h('div', { class: 'list' },
-      h('button', { class: 'list-row', onclick: openView }, h('span', { class: 'lr-title', text: 'Вид списка' }), h('span', { class: 'rchev' }, icon('chevron', 18))),
-      h('button', { class: 'list-row', onclick: openEpics }, h('span', { class: 'lr-title', text: 'Проекты' }), h('span', { class: 'n', text: data.epics.length }), h('span', { class: 'rchev' }, icon('chevron', 18))),
-      h('button', { class: 'list-row', onclick: openStatuses }, h('span', { class: 'lr-title', text: 'Статусы' }), h('span', { class: 'n', text: data.statuses.length }), h('span', { class: 'rchev' }, icon('chevron', 18)))) : null,
+      h('button', { class: 'list-row', onclick: () => openView({ back: openSettings }) }, h('span', { class: 'lr-title', text: 'Вид списка' }), h('span', { class: 'rchev' }, icon('chevron', 18))),
+      h('button', { class: 'list-row', onclick: () => openEpics({ back: openSettings }) }, h('span', { class: 'lr-title', text: 'Проекты' }), h('span', { class: 'n', text: data.epics.length }), h('span', { class: 'rchev' }, icon('chevron', 18))),
+      h('button', { class: 'list-row', onclick: () => openStatuses({ back: openSettings }) }, h('span', { class: 'lr-title', text: 'Статусы' }), h('span', { class: 'n', text: data.statuses.length }), h('span', { class: 'rchev' }, icon('chevron', 18)))) : null,
     h('div', { class: 'field-label', text: 'Жесты' }),
     h('p', { class: 'muted small', text: 'Свайп задачи влево — выполнено, вправо — наверх. Удержи задачу и тащи, чтобы поменять приоритет. Свайп от края экрана или по заголовкам — соседняя вкладка. Потяни список вниз, чтобы обновить.' }),
     h('div', { class: 'field-label', text: 'GitHub' }),
@@ -961,39 +1077,40 @@ function openSettings() {
       : `Права токена: ${tokenScopes.join(', ')} — ничего лишнего.` }) : null,
     token ? h('div', { class: 'list' },
       h('button', { class: 'list-row', onclick: async () => { closeSheet(); try { await pickProject(); } catch (e) { toast(e.message); } } }, h('span', { class: 'lr-title', text: 'Сменить доску' }), h('span', { class: 'rchev' }, icon('chevron', 18))),
-      h('button', { class: 'list-row', onclick: openReauth }, h('span', { class: 'lr-title', text: 'Заменить токен' }), h('span', { class: 'rchev' }, icon('chevron', 18)))) : null,
+      h('button', { class: 'list-row', onclick: () => openReauth({ back: openSettings }) }, h('span', { class: 'lr-title', text: 'Заменить токен' }), h('span', { class: 'rchev' }, icon('chevron', 18)))) : null,
     token ? h('button', { class: 'btn danger wide', onclick: disconnect }, 'Отключить GitHub на этом устройстве') : null,
     h('p', { class: 'muted small app-version', text: appVersion ? `Версия ${appVersion}` : 'Версия не определена' })));
 }
 
 const childrenOf = epicId => data.items.filter(it => epicKey(it) === epicId);
 
-function openEpics() {
+function openEpics(opts = {}) {
   const input = h('input', { type: 'text', name: 'project', placeholder: 'Название нового проекта…', 'aria-label': 'Название нового проекта', autocomplete: 'off', enterkeyhint: 'done', autocapitalize: 'sentences' });
   const create = async () => {
     const t = input.value.trim();
     if (!t) { input.focus(); return; }
+    if (data.epics.some(e => e.title.toLowerCase() === t.toLowerCase())) { toast(`Проект «${t}» уже есть`); input.focus(); return; }
     input.value = '';
     input.blur();
     await createEpic(t);
-    openEpics();
+    if ($('#sheetWrap').classList.contains('open') && $('#sheet').dataset.name === 'projects') openEpics(opts);
   };
   input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); create(); } });
   openSheet(h('div', {},
     h('h2', { text: 'Проекты' }),
     h('div', { class: 'list' }, [...data.epics, { id: NO_EPIC, title: 'Без проекта', virtual: true }].map(e => {
       const n = childrenOf(e.id).length;
-      return h('button', { class: 'list-row', onclick: () => openEpic(e) },
+      return h('button', { class: 'list-row', onclick: () => openEpic(e, { back: () => openEpics(opts) }) },
         swatch(e.id),
         h('span', { class: 'lr-title' + (e.virtual ? ' muted' : ''), text: e.title }),
         h('span', { class: 'n', text: n }),
         h('span', { class: 'rchev' }, icon('chevron', 18)));
     })),
     h('div', { class: 'field-label', text: 'Новый проект' }),
-    h('div', { class: 'inline-add' }, input, h('button', { class: 'btn primary', onclick: create }, 'Создать'))));
+    h('div', { class: 'inline-add' }, input, h('button', { class: 'btn primary', onclick: create }, 'Создать'))), null, { back: opts.back, name: 'projects' });
 }
 
-function openEpic(epic) {
+function openEpic(epic, { back = null } = {}) {
   const isVirtual = epic.id === NO_EPIC;
   const kids = childrenOf(epic.id);
   const selected = new Set();
@@ -1048,8 +1165,10 @@ function openEpic(epic) {
     isVirtual ? null : h('button', { class: 'btn danger wide delete', onclick: () => closeEpic(epic) }, icon('trash', 18), 'Удалить проект')),
     () => {
       const t = title.value.trim();
-      if (!isVirtual && ((t && t !== epic.title) || color !== epic.color)) renameEpic(epic, t || epic.title, color);
-    });
+      if (isVirtual || !((t && t !== epic.title) || color !== epic.color)) return;
+      if (t && t !== epic.title && data.epics.some(e => e.id !== epic.id && e.title.toLowerCase() === t.toLowerCase())) { toast(`Проект «${t}» уже есть — название не изменено`); return; }
+      renameEpic(epic, t || epic.title, color);
+    }, { back });
   autoGrow(title);
 }
 
@@ -1072,6 +1191,7 @@ function nextProjectColor() {
 }
 
 async function createEpic(title) {
+  if (queue.length) await flush();
   try {
     data.epics = await saveProjects([...data.epics, { id: null, title, color: nextProjectColor() }]);
     persistRender();
@@ -1086,16 +1206,9 @@ async function renameEpic(epic, title, color) {
 }
 
 async function bulkMove(tasks, dest) {
-  const moving = tasks.filter(t => !t.pending && (t.project ?? null) !== (dest?.id ?? null));
+  const moving = tasks.filter(t => (t.project ?? null) !== (dest?.id ?? null));
   if (!moving.length || !data.projectFieldId) return;
-  const prev = new Map(moving.map(t => [t, t.project]));
-  const ops = moving.map((t, i) => dest
-    ? `m${i}: updateProjectV2ItemFieldValue(input:{projectId:${JSON.stringify(project.id)},itemId:${JSON.stringify(t.itemId)},fieldId:${JSON.stringify(data.projectFieldId)},value:{singleSelectOptionId:${JSON.stringify(dest.id)}}}){clientMutationId}`
-    : `m${i}: clearProjectV2ItemFieldValue(input:{projectId:${JSON.stringify(project.id)},itemId:${JSON.stringify(t.itemId)},fieldId:${JSON.stringify(data.projectFieldId)}}){clientMutationId}`);
-  await mutateNow(
-    () => moving.forEach(t => { t.project = dest?.id ?? null; }),
-    () => moving.forEach(t => { t.project = prev.get(t); }),
-    async () => { for (let i = 0; i < ops.length; i += 20) await gql(`mutation{${ops.slice(i, i + 20).join(' ')}}`); });
+  for (const t of moving) setEpic(t, dest?.id ?? null);
   toast(`Перенесено: ${moving.length} → ${dest ? dest.title : 'без проекта'}`);
 }
 
@@ -1106,11 +1219,10 @@ async function closeEpic(epic) {
   closeSheet(true);
   const prev = data.epics;
   const next = data.epics.filter(e => e.id !== epic.id);
-  await mutateNow(() => { data.epics = next; }, () => { data.epics = prev; }, async () => { data.epics = await saveProjects(next); });
-  toast(`Проект «${epic.title}» удалён`);
+  if (await mutateNow(() => { data.epics = next; }, () => { data.epics = prev; }, async () => { data.epics = await saveProjects(next); })) toast(`Проект «${epic.title}» удалён`);
 }
 
-function openStatuses() {
+function openStatuses({ back = null } = {}) {
   const draft = data.statuses.map(s => ({ id: s.id, name: s.name, color: s.color || 'GRAY', description: s.description || '' }));
   const initial = JSON.stringify(draft);
   const listEl = h('div', { class: 'list' });
@@ -1133,28 +1245,47 @@ function openStatuses() {
     }));
   };
   draw();
+  const saveBtn = h('button', { class: 'btn primary wide' }, 'Сохранить');
+  let saving = false;
   const save = async () => {
-    const options = draft.map(s => ({ ...(s.id ? { id: s.id } : {}), name: s.name.trim() || 'Без названия', color: s.color, description: s.description }));
-    if (!options.length) { toast('Нужен хотя бы один статус'); return; }
-    closeSheet(true);
+    if (saving) return false;
+    const options = draft.map(s => ({ ...(s.id ? { id: s.id } : {}), name: s.name.trim(), color: s.color, description: s.description }));
+    if (!options.length) { toast('Нужен хотя бы один статус'); return false; }
+    if (options.some(o => !o.name)) { toast('У каждого статуса должно быть название'); return false; }
+    const names = options.map(o => o.name.toLowerCase());
+    if (new Set(names).size !== names.length) { toast('Названия статусов не должны повторяться'); return false; }
+    if (queue.length) await flush();
+    if (queue.length) { toast('Сначала дождись отправки изменений, потом сохрани статусы'); return false; }
+    saving = true;
+    saveBtn.disabled = true;
     try {
       const saved = (await gql(M.statuses, { f: data.fieldId, o: options })).updateProjectV2Field.projectV2Field.options;
       data.statuses = saved;
+      if ($('#sheet').dataset.name === 'statuses') closeSheet(true);
       persistRender();
       toast('Статусы сохранены');
-    } catch (e) { toast('Не сохранилось: ' + e.message); }
+      return true;
+    } catch (e) {
+      toast('Не сохранилось: ' + e.message + '. Изменения остались в редакторе');
+      return false;
+    } finally { saving = false; saveBtn.disabled = false; }
   };
+  saveBtn.addEventListener('click', save);
   openSheet(h('div', {},
     h('h2', { text: 'Статусы' }),
     h('p', { class: 'muted small', text: 'Тап по кружку меняет цвет. Порядок здесь — порядок вкладок и колонок на доске.' }),
     listEl,
     h('button', { class: 'btn wide', onclick: () => { draft.push({ id: null, name: 'Новый статус', color: 'GRAY', description: '' }); draw(); listEl.lastChild?.querySelector('input')?.select(); } }, icon('plus', 18), 'Добавить статус'),
-    h('button', { class: 'btn primary wide', onclick: save }, 'Сохранить')),
-    () => { if (JSON.stringify(draft) !== initial && confirm('Сохранить изменения статусов?')) save(); });
+    saveBtn),
+    () => { if (JSON.stringify(draft) !== initial && confirm('Сохранить изменения статусов?')) save().then(ok => { if (!ok) openStatuses({ back }); }); },
+    { back, name: 'statuses' });
 }
 
 function disconnect() {
   if (!confirm('Удалить токен и кэш с этого устройства?')) return;
+  generation++;
+  clearTimeout(retryTimer);
+  clearTimeout(loadRetryTimer);
   Object.values(LS).forEach(k => store.del(k));
   token = project = data = tab = renderedTab = null;
   collapsed = new Set();
@@ -1166,14 +1297,17 @@ function disconnect() {
 }
 
 async function mutateNow(apply, rollback, run) {
+  if (queue.length) await flush();
+  if (queue.length) { toast('Сначала дождись отправки изменений, потом повтори'); return false; }
   apply();
   persistRender();
-  try { await run(); persist(); }
+  try { await run(); persist(); return true; }
   catch (e) {
     rollback();
     persistRender();
-    toast(retryable(e) ? 'Нет связи — это действие нужно повторить онлайн' : e.message);
+    toast(retryable(e) ? 'Нет связи — повтори, когда появится сеть' : e.message);
     if (e.kind === 'auth') setNet('auth');
+    return false;
   }
 }
 
@@ -1225,9 +1359,17 @@ function applyOp(op) {
   }
 }
 
+const COALESCE = new Set(['status', 'project', 'text']);
+
 function enqueue(op) {
   op.qid = Date.now() + '-' + Math.random().toString(36).slice(2);
+  if (COALESCE.has(op.type)) {
+    const from = flushing ? 1 : 0;
+    const last = queue.length - 1;
+    if (last >= from && queue[last].type === op.type && queue[last].item === op.item) queue.pop();
+  }
   queue.push(op);
+  updateNet();
   store.set(LS.queue, queue);
   applyOp(op);
   persistRender();
@@ -1238,13 +1380,19 @@ const isTemp = id => typeof id === 'string' && id.startsWith('tmp-');
 
 async function execOp(op) {
   if (op.type === 'create') {
-    const issue = (await gql(M.create, { r: data.repoId, t: op.title, b: op.body || null, par: null, p: project.id })).createIssue.issue;
+    if (!data.repoId) throw fail('К доске не привязан репозиторий — привяжи его в настройках доски на GitHub', 'gql');
+    let issue = op.attempted ? await findCreatedIssue(op) : null;
+    if (!issue) {
+      op.attempted = true;
+      store.set(LS.queue, queue);
+      issue = (await gql(M.create, { r: data.repoId, t: op.title, b: op.body || null, par: null, p: project.id })).createIssue.issue;
+    }
     let itemId = issue.projectItems?.nodes.find(n => n.project.id === project.id)?.id;
     if (!itemId) itemId = (await gql(M.addItem, { p: project.id, c: issue.id })).addProjectV2ItemById.item.id;
     op.real = { itemId, id: issue.id, number: issue.number, url: issue.url };
     const optionId = op.statusId && op.statusId !== NO_STATUS ? op.statusId : null;
     const projectId = op.project && data.projectFieldId ? op.project : null;
-    if (optionId || projectId || op.top) queue.splice(queue.indexOf(op) + 1, 0, { qid: op.qid + '-place', type: 'place', item: itemId, issue: issue.id, optionId, projectId, top: !!op.top });
+    if (optionId || projectId || op.top) queue.splice(queue.indexOf(op) + 1, 0, { qid: op.qid + '-place', type: 'place', item: itemId, issue: issue.id, optionId, projectId, top: !!op.top, done: !!optionId && doneStatus()?.id === optionId });
     for (const q of queue) if ((q.type === 'subCreate' || q.type === 'subState') && q.parent === op.tmp) q.parent = issue.id;
     for (const q of queue) {
       if (q.item === op.tmp) { q.item = itemId; q.issue = issue.id; }
@@ -1257,7 +1405,12 @@ async function execOp(op) {
   }
   if (op.type === 'subCreate') {
     if (isTemp(op.parent)) return;
-    const issue = (await gql(M.createSub, { r: data.repoId, t: op.title, par: op.parent })).createIssue.issue;
+    let issue = op.attempted ? await findCreatedSub(op) : null;
+    if (!issue) {
+      op.attempted = true;
+      store.set(LS.queue, queue);
+      issue = (await gql(M.createSub, { r: data.repoId, t: op.title, par: op.parent })).createIssue.issue;
+    }
     op.real = { id: issue.id, number: issue.number, url: issue.url };
     for (const q of queue) if (q.type === 'subState' && q.issue === op.tmp) q.issue = issue.id;
     const parent = data.items.find(x => keyOf(x) === op.parent);
@@ -1276,7 +1429,8 @@ async function execOp(op) {
   if (op.type === 'status') {
     const state = it?.state ?? 'OPEN';
     if (!op.done && state === 'CLOSED') { await gql(M.reopen, { i: op.issue }); if (it) it.state = 'OPEN'; }
-    await gql(M.status, { p: project.id, i: op.item, f: data.fieldId, o: op.optionId });
+    if (op.optionId && data.statuses.some(x => x.id === op.optionId)) await gql(M.status, { p: project.id, i: op.item, f: data.fieldId, o: op.optionId });
+    else await gql(M.clearField, { p: project.id, i: op.item, f: data.fieldId });
     if (op.done && state === 'OPEN') { await gql(M.close, { i: op.issue, r: 'COMPLETED' }); if (it) it.state = 'CLOSED'; }
   } else if (op.type === 'project') {
     if (!data.projectFieldId) return;
@@ -1284,7 +1438,26 @@ async function execOp(op) {
     else await gql(M.clearField, { p: project.id, i: op.item, f: data.projectFieldId });
   } else if (op.type === 'text') await gql(M.text, { i: op.issue, t: op.title, b: op.body });
   else if (op.type === 'position') await gql(M.position, { p: project.id, i: op.item, a: op.after });
-  else if (op.type === 'remove') await gql(M.remove, { p: project.id, i: op.item, c: op.issue });
+  else if (op.type === 'remove') {
+    try {
+      op.attempted = true;
+      store.set(LS.queue, queue);
+      await gql(M.remove, { p: project.id, i: op.item, c: op.issue });
+    } catch (e) { if (!(op.attempted && e.notFound)) throw e; }
+  }
+}
+
+const FIND_RECENT_Q = `query($r:ID!){node(id:$r){... on Repository{issues(last:30,orderBy:{field:CREATED_AT,direction:ASC}){nodes{id number title url createdAt projectItems(first:10){nodes{id project{id}}}}}}}}`;
+
+async function findCreatedIssue(op) {
+  const since = Date.parse(op.createdAt || 0) - 120000;
+  const nodes = (await gql(FIND_RECENT_Q, { r: data.repoId })).node?.issues?.nodes || [];
+  return nodes.find(n => n.title === op.title && Date.parse(n.createdAt) >= since) || null;
+}
+
+async function findCreatedSub(op) {
+  const nodes = (await gql(M.subs, { i: op.parent })).node?.subIssues?.nodes || [];
+  return nodes.find(n => n.title === op.title) || null;
 }
 
 const PLACE_RETRY_MS = [800, 1600, 3200, 6400];
@@ -1295,6 +1468,7 @@ async function placeWithRetry(op) {
     try {
       await gql(M.placeNew, { p: project.id, i: op.item, f: data.fieldId, o: op.optionId || '', setStatus: !!op.optionId,
         pf: data.projectFieldId || data.fieldId, po: op.projectId || '', setProj: !!(op.projectId && data.projectFieldId), top: !!op.top });
+      if (op.done) { await gql(M.close, { i: op.issue, r: 'COMPLETED' }); const it = byItem(op.item); if (it) it.state = 'CLOSED'; }
       return;
     } catch (e) {
       if (e.kind !== 'gql' || attempt >= PLACE_RETRY_MS.length) throw e;
@@ -1312,23 +1486,28 @@ function dropOp(op) {
 function flush() {
   if (flushing) return flushing;
   let reload = false;
+  const gen = generation;
   flushing = (async () => {
-    while (queue.length && token && project && data) {
+    while (queue.length && token && project && data && gen === generation) {
       const op = queue[0];
       try { await execOp(op); }
       catch (e) {
+        if (gen !== generation) return;
         if (retryable(e)) { setNet('offline'); scheduleRetry(); return; }
         if (e.kind === 'auth') { setNet('auth'); return; }
+        if (e.kind !== 'gql') { toast(e.message); setNet('offline'); scheduleRetry(); return; }
         dropOp(op);
         if (op.type === 'create') {
           data.items = data.items.filter(x => x.itemId !== op.tmp);
-          queue = queue.filter(q => q.item !== op.tmp && q.after !== op.tmp);
+          queue = queue.filter(q => q.item !== op.tmp && q.after !== op.tmp && q.parent !== op.tmp);
           store.set(LS.queue, queue);
-        }
-        toast(op.type === 'place' ? 'Задача создана, но статус не сохранился — выбери его ещё раз' : 'Не сохранилось: ' + e.message);
+          newTaskDraft = { title: op.title, body: op.body || '' };
+          toast(`Задача «${op.title}» не создалась: ${e.message}. Текст сохранён в окне новой задачи`);
+        } else toast(op.type === 'place' ? 'Задача создана, но статус не сохранился — выбери его ещё раз' : 'Не сохранилось: ' + e.message);
         reload = true;
         continue;
       }
+      if (gen !== generation) return;
       dropOp(op);
       if (loading) doneWhileLoading.push(op);
       setNet('ok');
@@ -1336,6 +1515,7 @@ function flush() {
     }
   })().finally(() => {
     flushing = null;
+    if (gen !== generation) return;
     updateNet();
     if (updateReady) setTimeout(applyUpdateWhenSafe, 0);
     if (reload) load();
@@ -1361,7 +1541,7 @@ function updateNet() {
   if (netState === 'ok' && !queue.length) { badge.hidden = true; return; }
   badge.hidden = false;
   badge.className = 'net-badge ' + netState;
-  badge.textContent = netState === 'auth' ? 'Токен ⚠︎' : netState === 'offline' ? `Нет сети${queue.length ? ' · ' + queue.length : ''}` : `Сохраняю · ${queue.length}`;
+  badge.textContent = netState === 'auth' ? 'Токен ⚠︎' : netState === 'offline' ? (queue.length ? `Не отправлено · ${queue.length}` : 'Нет связи') : `Сохраняю · ${queue.length}`;
 }
 
 function onBadge() {
@@ -1373,7 +1553,7 @@ function onBadge() {
   }
 }
 
-function openReauth() {
+function openReauth({ back = null } = {}) {
   const input = h('input', { type: 'password', name: 'token', 'aria-label': 'Токен GitHub', placeholder: 'ghp_…', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'go' });
   const save = h('button', { class: 'btn primary wide' }, 'Сохранить');
   const go = async () => {
@@ -1403,7 +1583,7 @@ function openReauth() {
     h('h2', { text: 'Новый токен' }),
     h('p', { class: 'muted', text: queue.length ? `GitHub перестал принимать токен. Несохранённые изменения (${queue.length}) никуда не делись — они отправятся с новым токеном.` : 'GitHub перестал принимать токен — скорее всего, истёк срок. Создай новый с правами repo и project.' }),
     h('a', { class: 'btn wide', href: TOKEN_URL, target: '_blank', rel: 'noopener' }, 'Создать токен на GitHub'),
-    input, save));
+    input, save), null, { back });
   input.focus();
 }
 
@@ -1413,8 +1593,9 @@ function warnScopes() {
 }
 
 function setStatus(it, optionId) {
-  if (it.status === optionId) return;
-  enqueue({ type: 'status', item: it.itemId, issue: it.id, optionId, done: doneStatus()?.id === optionId });
+  const target = optionId && data.statuses.some(x => x.id === optionId) ? optionId : null;
+  if ((it.status ?? null) === target) return;
+  enqueue({ type: 'status', item: it.itemId, issue: it.id, optionId: target, done: !!target && doneStatus()?.id === target });
 }
 
 function setEpic(it, epicId) {
@@ -1438,10 +1619,11 @@ function placeAt(it, index) {
   const siblings = siblingsOf(it);
   const from = siblings.indexOf(it);
   const others = siblings.filter(x => x !== it);
-  if (!others.length || index < 0 || index > others.length || index === from) return;
+  if (!others.length || index < 0 || index > others.length || index === from) return false;
   const rest = data.items.filter(x => x !== it);
   const after = index === 0 ? rest[rest.indexOf(others[0]) - 1] ?? null : others[index - 1];
   enqueue({ type: 'position', item: it.itemId, after: after?.itemId ?? null });
+  return true;
 }
 
 const tmpId = () => 'tmp-' + Date.now() + '-' + Math.random().toString(36).slice(2);
@@ -1515,7 +1697,7 @@ function openSearch() {
     if (!q) { results.replaceChildren(h('p', { class: 'muted small', text: `Поиск по всем ${data.items.length} задачам, включая Done` })); return; }
     const found = searchItems(q);
     results.replaceChildren(
-      h('p', { class: 'muted small', text: found.length ? `Найдено: ${found.length}` : 'Ничего не нашлось' }),
+      h('p', { class: 'muted small', text: !found.length ? 'Ничего не нашлось' : found.length > 60 ? `Найдено: ${found.length}, показаны первые 60 — уточни запрос` : `Найдено: ${found.length}` }),
       found.length ? h('div', { class: 'list' }, found.slice(0, 60).map(it => {
         const st = data.statuses.find(x => x.id === it.status);
         return h('button', { class: 'list-row search-row' + (it.status === doneId ? ' done' : ''), onclick: () => { closeSheet(true); openTask(it); } },
@@ -1547,7 +1729,7 @@ function bindTabSwipe() {
   document.addEventListener('touchstart', e => {
     active = false;
     if (e.touches.length !== 1 || !data || !token || root.classList.contains('locked') || drag) return;
-    if (e.target.closest('.tabs,.top,.fab,.toast')) return;
+    if (e.target.closest('.tabs,.top,.fab,.toast,.sheet-wrap.open,.net-badge')) return;
     x0 = e.touches[0].clientX; y0 = e.touches[0].clientY;
     const atEdge = x0 < EDGE || x0 > window.innerWidth - EDGE;
     if (!atEdge && startsOnRow(e)) return;
@@ -1588,7 +1770,10 @@ function bindTabSwipe() {
   };
   document.addEventListener('touchend', end, { capture: true });
   document.addEventListener('touchcancel', () => { active = false; list.classList.remove('tab-swiping'); list.style.transform = ''; }, { capture: true });
-  document.addEventListener('click', e => { if (Date.now() - tabSwipeAt < 400) { e.stopPropagation(); e.preventDefault(); } }, { capture: true });
+  document.addEventListener('click', e => {
+    const tapThrough = Date.now() - sheetClosedAt < TAP_THROUGH_MS && !!e.target.closest('#list');
+    if (Date.now() - tabSwipeAt < 400 || tapThrough) { e.stopPropagation(); e.preventDefault(); }
+  }, { capture: true });
 }
 
 let toastTimer;
@@ -1637,16 +1822,24 @@ function bindUpdates() {
 }
 
 let toastMs = 0;
+let deferredToast = null;
+
+function hideToast() {
+  $('#toast').classList.remove('show');
+  if (deferredToast) { const next = deferredToast; deferredToast = null; setTimeout(() => toast(next), 220); }
+}
+
 function hideToastLater() {
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $('#toast').classList.remove('show'), toastMs);
+  toastTimer = setTimeout(hideToast, toastMs);
 }
 
 function toast(msg, { action, onAction } = {}) {
   const t = $('#toast');
+  if (!action && t.classList.contains('show') && t.classList.contains('has-action')) { deferredToast = msg; return; }
   t.replaceChildren(h('span', { text: msg }));
   t.classList.toggle('has-action', !!action);
-  if (action) t.append(h('button', { onclick: () => { t.classList.remove('show'); onAction(); } }, action));
+  if (action) t.append(h('button', { onclick: () => { clearTimeout(toastTimer); onAction(); hideToast(); } }, action));
   t.classList.add('show');
   toastMs = action ? 6000 : 2400;
   hideToastLater();
@@ -1679,7 +1872,7 @@ $('#settingsBtn').addEventListener('click', openSettings);
 $('#searchBtn').addEventListener('click', () => data && openSearch());
 $('#netBadge').addEventListener('click', onBadge);
 window.addEventListener('online', () => { flush(); load(); });
-$('#sheetWrap').addEventListener('click', e => { if (e.target.id === 'sheetWrap') closeSheet(); });
+$('#sheetWrap').addEventListener('click', e => { if (e.target.id === 'sheetWrap' && $('#sheetWrap').classList.contains('open')) closeSheet(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#sheetWrap').classList.contains('open')) closeSheet(); });
 $('#toast').addEventListener('touchstart', () => clearTimeout(toastTimer), { passive: true });
 $('#toast').addEventListener('touchend', hideToastLater);
@@ -1696,6 +1889,6 @@ bindSheetDrag();
 bindPullToRefresh();
 bindTabSwipe();
 bindViewport();
-render();
+try { render(); } catch { data = null; store.del(LS.cache); render(); }
 updateNet();
 load();

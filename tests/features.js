@@ -107,8 +107,8 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
   const g2 = await groups();
   const moved = g2.find(([g]) => g === 'Тестовый проект');
   check('bulk move puts 2 tasks into new epic', moved && moved[1].length === 2, JSON.stringify(moved));
-  const bulk = (await calls()).filter(c => c.q.includes('m0: updateProjectV2ItemFieldValue')).at(-1);
-  check('bulk move is one aliased request', bulk && bulk.q.includes('m1: updateProjectV2ItemFieldValue') && bulk.q.includes('"PF"'), bulk?.q);
+  const moves = (await calls()).filter(c => c.q.includes('updateProjectV2ItemFieldValue') && c.variables.f === 'PF' && c.variables.o === 'new3');
+  check('bulk move goes through the queue, one call per task', moves.length === 2, JSON.stringify(moves.map(m => m.variables.i)));
 
   await page.tap('.group:has(.gt:text-is("Тестовый проект")) .gh-more');
   await wait(300);

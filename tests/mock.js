@@ -10,15 +10,17 @@
     .concat([['o2', 'E2', 'Собрать прототип'], ['o1', 'E3', 'Подготовить презентацию'], ['o2', null, 'Задача без проекта'], ['o5', 'E1', 'Сдать анализы'], ['o5', 'E1', 'Купить фильтры на воду'], [null, 'E3', 'Задача из удалённого статуса']])
     .map(([s, e, t], i) => ({ id: 'PVTI' + i, isArchived: false, fieldValueByName: s ? { optionId: s } : null, proj: e ? { optionId: e } : null, cs: i === 2 ? { text: 'local_11111111-2222-4333-8444-555555555555 | aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' } : null, content: { __typename: 'Issue', id: 'I' + i, number: 10 + i, title: t, body: i === 1 ? 'детали' : i === 2 ? 'План:\n- Первый пункт\n- Второй пункт\n• Третий пункт' : '', state: s === 'o5' ? 'CLOSED' : 'OPEN', url: 'https://github.com/', createdAt: ago(e ? age[e] : 40), parent: null, subIssuesSummary: subIssues['I' + i] ? { total: subIssues['I' + i].length, completed: subIssues['I' + i].filter(x => x.state === 'CLOSED').length } : { total: 0, completed: 0 } } }));
   let n = 100;
+  const created = [];
   window.__calls = [];
   window.__scopes = localStorage.getItem('mock.scopes') || 'project, repo';
   const answer = (q, v) => {
     if (q.includes('viewer')) return { viewer: { login: 'tester', projectsV2: { nodes: [{ id: 'P1', number: 2, title: 'Personal Board', closed: false }] } } };
     if (q.includes('items(first:100')) return { node: { title: 'Personal Board', field: { id: 'F', options: statuses }, pf: localStorage.getItem('mock.noProjectField') ? null : { id: 'PF', options: projects }, repositories: { nodes: [{ id: 'R' }] }, items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: items } } };
     if (q.includes('subIssues(first:100)')) return { node: { subIssues: { nodes: subIssues[v.i] || [] } } };
+    if (q.includes('issues(last:30')) return { node: { issues: { nodes: created } } };
     if (q.includes('createIssue(') && !q.includes('projectV2Ids')) { n++; return { createIssue: { issue: { id: 'S' + n, number: n, title: v.t, url: 'https://github.com/', state: 'OPEN' } } }; }
     if (q.includes('createProjectV2Field')) return { createProjectV2Field: { projectV2Field: { id: 'PF', options: v.o.map((o, i) => ({ id: 'new' + i, ...o })) } } };
-    if (q.includes('createIssue(')) { n++; return { createIssue: { issue: { id: 'I' + n, number: n, url: 'https://github.com/', projectItems: { nodes: [{ id: 'PVTI' + n, project: { id: 'P1' } }] } } } }; }
+    if (q.includes('createIssue(')) { n++; const issue = { id: 'I' + n, number: n, title: v.t, url: 'https://github.com/', createdAt: new Date().toISOString(), projectItems: { nodes: [{ id: 'PVTI' + n, project: { id: 'P1' } }] } }; created.push(issue); return { createIssue: { issue } }; }
     if (q.includes('updateProjectV2Field(')) return { updateProjectV2Field: { projectV2Field: { options: v.o.map((o, i) => ({ id: o.id || 'new' + i, name: o.name, color: o.color, description: o.description })) } } };
     if (q.includes('addProjectV2ItemById')) return { addProjectV2ItemById: { item: { id: 'PVTI' + n } } };
     return {};

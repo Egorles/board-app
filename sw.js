@@ -1,4 +1,5 @@
-const CACHE = 'board-v15';
+const CACHE = 'board-v16';
+const NETWORK_TIMEOUT_MS = 4000;
 const SHELL = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
@@ -15,8 +16,10 @@ self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (url.origin !== location.origin || e.request.method !== 'GET') return;
   e.respondWith(
-    fetch(e.request)
-      .then(r => { const copy = r.clone(); caches.open(CACHE).then(c => c.put(e.request, copy)); return r; })
+    Promise.race([
+      fetch(e.request).then(r => { if (r.ok) { const copy = r.clone(); caches.open(CACHE).then(c => c.put(e.request, copy)); } return r; }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), NETWORK_TIMEOUT_MS)),
+    ]).then(r => r.ok ? r : caches.match(e.request).then(c => c || r))
       .catch(() => caches.match(e.request).then(r => r || caches.match('./index.html')))
   );
 });

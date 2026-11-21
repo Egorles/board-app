@@ -139,7 +139,7 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
   await page.tap('#groupBtn');
   await page.waitForTimeout(300);
   await page.tap('#sheet .list-row:has-text("общим списком")');
-  await page.waitForTimeout(300);
+  await page.waitForTimeout(500);
   const flat = await page.evaluate(() => ({ groups: document.querySelectorAll('.group-head').length, labels: [...document.querySelectorAll('.re')].map(e => e.textContent), rows: [...document.querySelectorAll('.rtt')].map(e => e.textContent) }));
   check('grouping off: no group headers', flat.groups === 0);
   check('grouping off: epic labels on rows', flat.labels.includes('Проект Альфа'));

@@ -65,7 +65,7 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
   await closeSheet();
   await wait(300);
   check('offline: created task shown as pending', await page.$$eval('.row.pending', r => r.some(x => x.textContent.includes('Офлайн задача'))));
-  check('offline: badge shows queue', /Нет сети · 2/.test(await badge()), await badge());
+  check('offline: badge shows queue', /Не отправлено · 2/.test(await badge()), await badge());
   check('offline: queue persisted', await page.evaluate(() => JSON.parse(localStorage.getItem('pb.queue')).length === 2));
   await page.screenshot({ path: `${OUT}/o1-offline.png` });
 
@@ -74,7 +74,7 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
   await wait(500);
   const afterReload = await titles();
   check('offline reload: changes survive', afterReload.includes('Офлайн задача') && !afterReload.includes('Собрать отчёт'), afterReload.slice(0, 4).join(' | '));
-  check('offline reload: badge still shows queue', /Нет сети · 2/.test(await badge()), await badge());
+  check('offline reload: badge still shows queue', /Не отправлено · 2/.test(await badge()), await badge());
 
   await page.evaluate(() => { localStorage.removeItem('mock.offline'); window.dispatchEvent(new Event('online')); });
   await wait(3000);
