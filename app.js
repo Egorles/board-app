@@ -16,6 +16,7 @@ const TAB_SWIPE = 60;
 const RETRY_MS = 15000;
 const REQUEST_TIMEOUT_MS = 20000;
 const MAX_TRANSIENT_MS = 60 * 60e3;
+const FORBIDDEN_LIMIT = 2;
 const ALLOWED_SCOPES = ['repo', 'project'];
 
 const store = {
@@ -134,7 +135,7 @@ async function gql(query, variables = {}, { optionalFields = [] } = {}) {
   const missingScopes = !!tokenScopes && !ALLOWED_SCOPES.every(x => tokenScopes.includes(x));
   if (r.status === 403 && (r.headers.get('X-RateLimit-Remaining') === '0' || r.headers.get('Retry-After') || secondaryLimit)) throw fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient');
   if (r.status === 403 && missingScopes) throw fail('У токена не хватает прав repo и project — замени его, изменения дождутся', 'perm');
-  if (r.status === 403) throw fail('GitHub отказал в доступе (403) — повторю позже', 'http');
+  if (r.status === 403) throw fail('GitHub отказал в доступе (403) — возможно, у токена не хватает прав', 'forbidden');
   if (!r.ok) throw fail(`GitHub не принял запрос (код ${r.status})`, j ? 'http' : 'transient');
   if (!j) throw fail('GitHub ответил непонятно — изменения отправятся позже', 'transient');
   const errors = (j.errors || []).filter(e => !(e.type === 'NOT_FOUND' && optionalFields.includes(e.path?.at(-1))));
@@ -246,7 +247,7 @@ async function load() {
   } catch (e) {
     if (gen !== generation) return;
     if (retryable(e)) { setNet('offline'); scheduleLoadRetry(); }
-    else if (e.kind === 'auth' || e.kind === 'perm') setNet('auth', e.message);
+    else if (e.kind === 'auth' || e.kind === 'perm' || e.kind === 'forbidden') setNet('auth', e.message);
     else if (e.kind === 'board' || (e.notFound && e.path?.[0] === 'node')) { data = null; store.del(LS.cache); showBoardProblem(e.kind === 'board' ? e.message : 'Доска не найдена или к ней нет доступа. Выбери другую доску.'); }
     else toast(e.message || 'Не удалось загрузить доску');
   } finally {
@@ -1501,9 +1502,10 @@ function flush() {
         if (gen !== generation) return;
         if (e.kind === 'network') { setNet('offline'); scheduleRetry(); return; }
         if (e.kind === 'auth' || e.kind === 'perm') { setNet('auth', e.message); return; }
+        if (e.kind === 'forbidden' && (op.forbidden = (op.forbidden || 0) + 1) >= FORBIDDEN_LIMIT) { store.set(LS.queue, queue); setNet('auth', e.message); return; }
         if (e.kind !== 'gql' && Date.now() - (op.transientSince ??= Date.now()) < MAX_TRANSIENT_MS) {
           store.set(LS.queue, queue);
-          if (e.kind === 'http') toast(e.message);
+          if (e.kind === 'http' || e.kind === 'forbidden') toast(e.message);
           setNet('offline');
           scheduleRetry();
           return;

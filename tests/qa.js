@@ -98,6 +98,20 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
   }
 
   {
+    const { ctx, page, wait } = await fresh();
+    await page.evaluate(() => {
+      const real = window.fetch;
+      window.fetch = async (u, o) => (String(u).includes('graphql') && o.body.includes('mutation')) ? new Response(JSON.stringify({ message: 'Resource not accessible by personal access token' }), { status: 403 }) : real(u, o);
+    });
+    await page.tap('.row:has-text("Собрать отчёт")'); await wait(400);
+    await page.tap('#sheet .qa:has-text("Pause")'); await wait(1000);
+    await page.evaluate(() => flush()); await wait(1000);
+    const st2 = await page.evaluate(() => ({ q: queue.length, net: netState }));
+    check('repeated 403 with unknown scopes asks for a new token and keeps the change', st2.q === 1 && st2.net === 'auth', JSON.stringify(st2));
+    await ctx.close();
+  }
+
+  {
     const { ctx, page, wait, calls } = await fresh();
     await page.evaluate(() => {
       const real = window.fetch; let lose = true;
