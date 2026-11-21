@@ -15,6 +15,7 @@ const AUTOSCROLL_SPEED = 0.6;
 const TAB_SWIPE = 60;
 const RETRY_MS = 15000;
 const REQUEST_TIMEOUT_MS = 20000;
+const MAX_TRANSIENT_TRIES = 8;
 const ALLOWED_SCOPES = ['repo', 'project'];
 
 const store = {
@@ -129,14 +130,14 @@ async function gql(query, variables = {}, { optionalFields = [] } = {}) {
   if (r.status >= 500 || r.status === 429) throw fail(`GitHub временно недоступен (${r.status})`, 'transient');
   let j;
   try { j = await r.json(); } catch { j = null; } finally { clearTimeout(timer); }
-  if (r.status === 403 && (r.headers.get('X-RateLimit-Remaining') === '0' || r.headers.get('Retry-After') || /rate limit/i.test(JSON.stringify(j || '')))) throw fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient');
+  if (r.status === 403 && (r.headers.get('X-RateLimit-Remaining') === '0' || r.headers.get('Retry-After'))) throw fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient');
   if (r.status === 403) throw fail('Не хватает прав токена — замени его в настройках', 'http');
-  if (!r.ok) throw fail(`GitHub не принял запрос (код ${r.status}) — изменения отправятся позже`, 'transient');
+  if (!r.ok) throw fail(`GitHub не принял запрос (код ${r.status})`, 'http');
   if (!j) throw fail('GitHub ответил непонятно — изменения отправятся позже', 'transient');
   const errors = (j.errors || []).filter(e => !(e.type === 'NOT_FOUND' && optionalFields.includes(e.path?.at(-1))));
   if (errors.length) {
     const raw = errors.map(e => `${e.type || ''} ${e.message}`).join('; ');
-    if (/RATE_LIMITED|rate limit|timeout|Something went wrong/i.test(raw)) throw Object.assign(fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient'), { detail: raw });
+    if (errors.every(e => e.type === 'RATE_LIMITED')) throw Object.assign(fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient'), { detail: raw });
     const notFound = errors.some(e => e.type === 'NOT_FOUND');
     const text = notFound ? 'Не найдено на GitHub — возможно, удалено. Обнови список'
       : /FORBIDDEN|permission|scope/i.test(raw) ? 'Не хватает прав токена — замени его в настройках'
@@ -1439,11 +1440,12 @@ async function execOp(op) {
   } else if (op.type === 'text') await gql(M.text, { i: op.issue, t: op.title, b: op.body });
   else if (op.type === 'position') await gql(M.position, { p: project.id, i: op.item, a: op.after });
   else if (op.type === 'remove') {
+    const isRetry = !!op.attempted;
+    op.attempted = true;
+    store.set(LS.queue, queue);
     try {
-      op.attempted = true;
-      store.set(LS.queue, queue);
       await gql(M.remove, { p: project.id, i: op.item, c: op.issue });
-    } catch (e) { if (!(op.attempted && e.notFound)) throw e; }
+    } catch (e) { if (!(isRetry && e.notFound)) throw e; }
   }
 }
 
@@ -1493,9 +1495,9 @@ function flush() {
       try { await execOp(op); }
       catch (e) {
         if (gen !== generation) return;
-        if (retryable(e)) { setNet('offline'); scheduleRetry(); return; }
+        if (e.kind === 'network') { setNet('offline'); scheduleRetry(); return; }
         if (e.kind === 'auth') { setNet('auth'); return; }
-        if (e.kind !== 'gql') { toast(e.message); setNet('offline'); scheduleRetry(); return; }
+        if (e.kind === 'transient' && (op.tries = (op.tries || 0) + 1) <= MAX_TRANSIENT_TRIES) { store.set(LS.queue, queue); setNet('offline'); scheduleRetry(); return; }
         dropOp(op);
         if (op.type === 'create') {
           data.items = data.items.filter(x => x.itemId !== op.tmp);

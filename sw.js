@@ -1,4 +1,4 @@
-const CACHE = 'board-v16';
+const CACHE = 'board-v17';
 const NETWORK_TIMEOUT_MS = 4000;
 const SHELL = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 

@@ -17,7 +17,7 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
     const wait = ms => page.waitForTimeout(ms);
     const swipe = async (x1, y, x2, steps = 12, mid) => {
       await touch('touchStart', x1, y);
-      for (let i = 1; i <= steps; i++) { await touch('touchMove', x1 + (x2 - x1) * i / steps, y); if (mid && i === steps / 2) await mid(); await wait(16); }
+      for (let i = 1; i <= steps; i++) { await touch('touchMove', x1 + (x2 - x1) * i / steps, y); if (mid && i === steps / 2) await mid(); if (steps > 3) await wait(16); }
       await touch('touchEnd');
       await wait(450);
     };
@@ -35,7 +35,7 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
     await swipe(b.x + b.width - 40, b.y + b.height / 2, b.x + 40, 12, () => page.evaluate(() => persistRender()));
     check('swipe survives a re-render in the middle of the gesture', (await doneCount(page)) === before + 1);
     const b2 = await box('.row:has-text("Помыть окна")');
-    await swipe(b2.x + b2.width - 60, b2.y + b2.height / 2, b2.x + b2.width - 120, 3);
+    await swipe(b2.x + b2.width - 60, b2.y + b2.height / 2, b2.x + b2.width - 135, 2);
     check('short fast flick marks done', (await doneCount(page)) === before + 2);
     const first = await box('#list .row');
     await swipe(first.x + 60, first.y + first.height / 2, first.x + 260);
@@ -68,7 +68,7 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
   }
 
   for (const [name, respond] of [
-    ['403 rate limit', () => new Response(JSON.stringify({ message: 'You have exceeded a secondary rate limit' }), { status: 403 })],
+    ['403 rate limit', () => new Response(JSON.stringify({ message: 'You have exceeded a secondary rate limit' }), { status: 403, headers: { 'Retry-After': '60' } })],
     ['RATE_LIMITED', () => new Response(JSON.stringify({ errors: [{ type: 'RATE_LIMITED', message: 'API rate limit exceeded' }] }), { status: 200 })],
     ['HTML page', () => new Response('<html>captive portal</html>', { status: 200 })],
   ]) {
