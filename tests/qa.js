@@ -88,12 +88,12 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
     const { ctx, page, wait } = await fresh();
     await page.evaluate(() => {
       const real = window.fetch;
-      window.fetch = async (u, o) => (String(u).includes('graphql') && o.body.includes('mutation')) ? new Response(JSON.stringify({ message: 'Resource not accessible by personal access token' }), { status: 403 }) : real(u, o);
+      window.fetch = async (u, o) => (String(u).includes('graphql') && o.body.includes('mutation')) ? new Response(JSON.stringify({ message: 'Resource not accessible by personal access token' }), { status: 403, headers: { 'X-OAuth-Scopes': 'repo' } }) : real(u, o);
     });
     await page.tap('.row:has-text("Собрать отчёт")'); await wait(400);
     await page.tap('#sheet .qa:has-text("Pause")'); await wait(1200);
     const st = await page.evaluate(() => ({ q: queue.length, net: netState, badge: document.getElementById('netBadge').textContent }));
-    check('403 without rate-limit signals keeps the change and asks for a new token', st.q === 1 && st.net === 'auth' && /Токен/.test(st.badge), JSON.stringify(st));
+    check('403 with missing project scope keeps the change and asks for a new token', st.q === 1 && st.net === 'auth' && /Токен/.test(st.badge), JSON.stringify(st));
     await ctx.close();
   }
 

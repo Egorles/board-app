@@ -130,9 +130,11 @@ async function gql(query, variables = {}, { optionalFields = [] } = {}) {
   if (r.status >= 500 || r.status === 429 || r.status === 408) throw fail(`GitHub временно недоступен (${r.status})`, 'transient');
   let j;
   try { j = await r.json(); } catch { j = null; } finally { clearTimeout(timer); }
-  const secondaryLimit = typeof j?.message === 'string' && /secondary rate limit|abuse detection/i.test(j.message);
+  const secondaryLimit = typeof j?.message === 'string' && /rate limit|abuse detection/i.test(j.message);
+  const missingScopes = !!tokenScopes && !ALLOWED_SCOPES.every(x => tokenScopes.includes(x));
   if (r.status === 403 && (r.headers.get('X-RateLimit-Remaining') === '0' || r.headers.get('Retry-After') || secondaryLimit)) throw fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient');
-  if (r.status === 403) throw fail('У токена не хватает прав — замени его, изменения дождутся', 'perm');
+  if (r.status === 403 && missingScopes) throw fail('У токена не хватает прав repo и project — замени его, изменения дождутся', 'perm');
+  if (r.status === 403) throw fail('GitHub отказал в доступе (403) — повторю позже', 'http');
   if (!r.ok) throw fail(`GitHub не принял запрос (код ${r.status})`, j ? 'http' : 'transient');
   if (!j) throw fail('GitHub ответил непонятно — изменения отправятся позже', 'transient');
   const errors = (j.errors || []).filter(e => !(e.type === 'NOT_FOUND' && optionalFields.includes(e.path?.at(-1))));
@@ -1499,8 +1501,9 @@ function flush() {
         if (gen !== generation) return;
         if (e.kind === 'network') { setNet('offline'); scheduleRetry(); return; }
         if (e.kind === 'auth' || e.kind === 'perm') { setNet('auth', e.message); return; }
-        if (e.kind === 'transient' && Date.now() - (op.transientSince ??= Date.now()) < MAX_TRANSIENT_MS) {
+        if (e.kind !== 'gql' && Date.now() - (op.transientSince ??= Date.now()) < MAX_TRANSIENT_MS) {
           store.set(LS.queue, queue);
+          if (e.kind === 'http') toast(e.message);
           setNet('offline');
           scheduleRetry();
           return;
@@ -1562,6 +1565,8 @@ function updateNet() {
 }
 
 function onBadge() {
+  retryAttempts = 0;
+  loadRetryAttempts = 0;
   if (netState === 'auth') return openReauth();
   if (netState === 'offline') {
     toast(queue.length ? `Изменений в очереди: ${queue.length}. Отправятся, когда появится связь` : 'Нет связи с GitHub — на экране сохранённая версия');
@@ -1582,8 +1587,8 @@ function openReauth({ back = null } = {}) {
     try {
       await gql('{viewer{login}}');
       store.set(LS.token, token);
-      netState = 'ok';
-      updateNet();
+      netState = 'auth';
+      setNet('ok');
       closeSheet(true);
       warnScopes();
       await flush();
