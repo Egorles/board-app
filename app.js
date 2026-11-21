@@ -133,7 +133,7 @@ async function gql(query, variables = {}, { optionalFields = [] } = {}) {
   const secondaryLimit = typeof j?.message === 'string' && /secondary rate limit|abuse detection/i.test(j.message);
   if (r.status === 403 && (r.headers.get('X-RateLimit-Remaining') === '0' || r.headers.get('Retry-After') || secondaryLimit)) throw fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient');
   if (r.status === 403) throw fail('Не хватает прав токена — замени его в настройках', 'http');
-  if (!r.ok) throw fail(`GitHub не принял запрос (код ${r.status})`, 'http');
+  if (!r.ok) throw fail(`GitHub не принял запрос (код ${r.status})`, j ? 'http' : 'transient');
   if (!j) throw fail('GitHub ответил непонятно — изменения отправятся позже', 'transient');
   const errors = (j.errors || []).filter(e => !(e.type === 'NOT_FOUND' && optionalFields.includes(e.path?.at(-1))));
   if (errors.length) {
@@ -1498,7 +1498,13 @@ function flush() {
         if (gen !== generation) return;
         if (e.kind === 'network') { setNet('offline'); scheduleRetry(); return; }
         if (e.kind === 'auth') { setNet('auth'); return; }
-        if (e.kind === 'transient' && Date.now() - (op.transientSince ??= Date.now()) < MAX_TRANSIENT_MS) { store.set(LS.queue, queue); setNet('offline'); scheduleRetry(); return; }
+        if (e.kind !== 'gql' && Date.now() - (op.transientSince ??= Date.now()) < MAX_TRANSIENT_MS) {
+          store.set(LS.queue, queue);
+          if (e.kind === 'http') toast(e.message + ' — повторю позже');
+          setNet('offline');
+          scheduleRetry();
+          return;
+        }
         dropOp(op);
         if (op.type === 'create') {
           data.items = data.items.filter(x => x.itemId !== op.tmp);
