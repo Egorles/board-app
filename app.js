@@ -61,6 +61,7 @@ const ICONS = {
   trash: ['<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>'],
   sub: ['<path d="m15 10 5 5-5 5"/>', '<path d="M4 4v7a4 4 0 0 0 4 4h12"/>'],
   split: ['<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'],
+  link: ['<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>', '<path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>'],
 };
 
 function icon(name, size = 20) {
@@ -810,6 +811,21 @@ function subtasksBlock(it, body) {
   return h('div', { class: 'subtasks' }, head, note, list, addRow, h('div', { class: 'sub-actions' }, openAdd, splitBtn));
 }
 
+async function copyLink(url) {
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+  } catch {
+    const ta = h('textarea', { 'aria-hidden': 'true', style: 'position:fixed;opacity:0;top:0;left:0' });
+    ta.value = url;
+    document.body.append(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  toast('Ссылка скопирована');
+}
+
 function openTask(it) {
   const title = h('textarea', { class: 't-title', rows: '1', enterkeyhint: 'done', autocapitalize: 'sentences', 'aria-label': 'Название задачи' });
   title.value = it.title;
@@ -837,6 +853,7 @@ function openTask(it) {
   openSheet(h('div', { class: 'task' },
     h('div', { class: 'sheet-head' },
       h('span', { class: 'sh-meta' }, proj ? swatch(proj) : null, meta),
+      h('button', { class: 'icon-btn copy-link', 'aria-label': 'Скопировать ссылку на задачу', disabled: it.url ? null : true, onclick: () => copyLink(it.url) }, icon('link', 20)),
       h('button', { class: 'link-btn', onclick: () => closeSheet() }, 'Закрыть')),
     it.parent ? h('button', { class: 'parent-link', disabled: parentItem ? null : true, onclick: () => { closeSheet(); openTask(parentItem); } },
       icon('sub', 15), h('span', { text: `Часть задачи «${it.parent.title}»` })) : null,

@@ -33,6 +33,10 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
     await wait(400);
     await shot('task');
     check(`${scheme}: task sheet has Закрыть, no Готово`, !!(await page.$('#sheet .link-btn:text-is("Закрыть")')) && !(await page.$('#sheet button:text-is("Готово")')));
+    await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(BASE).origin });
+    await page.tap('#sheet .copy-link');
+    await wait(300);
+    check(`${scheme}: copy link button copies the issue URL`, (await page.evaluate(() => navigator.clipboard.readText())) === 'https://github.com/' && /Ссылка скопирована/.test(await page.textContent('#toast')));
     const qa = await page.$$eval('#sheet .qa', b => b.map(x => x.textContent));
     check(`${scheme}: quick actions Выполнено / Pause / Backlog`, qa.join('|') === 'Выполнено|Pause|Backlog', qa.join('|'));
     const lines = await page.$$eval('#sheet .chip-line .chips', cs => cs.map(c => ({ wrap: getComputedStyle(c).flexWrap, h: c.getBoundingClientRect().height })));
