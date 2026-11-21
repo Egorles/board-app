@@ -132,7 +132,7 @@ async function gql(query, variables = {}, { optionalFields = [] } = {}) {
   try { j = await r.json(); } catch { j = null; } finally { clearTimeout(timer); }
   const secondaryLimit = typeof j?.message === 'string' && /secondary rate limit|abuse detection/i.test(j.message);
   if (r.status === 403 && (r.headers.get('X-RateLimit-Remaining') === '0' || r.headers.get('Retry-After') || secondaryLimit)) throw fail('GitHub временно ограничил запросы — изменения отправятся позже', 'transient');
-  if (r.status === 403) throw fail('Не хватает прав токена — замени его в настройках', 'http');
+  if (r.status === 403) throw fail('У токена не хватает прав — замени его, изменения дождутся', 'perm');
   if (!r.ok) throw fail(`GitHub не принял запрос (код ${r.status})`, j ? 'http' : 'transient');
   if (!j) throw fail('GitHub ответил непонятно — изменения отправятся позже', 'transient');
   const errors = (j.errors || []).filter(e => !(e.type === 'NOT_FOUND' && optionalFields.includes(e.path?.at(-1))));
@@ -188,7 +188,8 @@ const projectsFrom = options => options.map(o => ({ id: o.id, title: o.name, col
 
 function scheduleLoadRetry() {
   clearTimeout(loadRetryTimer);
-  loadRetryTimer = setTimeout(() => { loadRetryTimer = null; load(); }, RETRY_MS);
+  if (loadRetryAttempts >= MAX_AUTO_RETRIES) return;
+  loadRetryTimer = setTimeout(() => { loadRetryTimer = null; load(); }, backoff(loadRetryAttempts++));
 }
 
 function showBoardProblem(message) {
@@ -243,7 +244,7 @@ async function load() {
   } catch (e) {
     if (gen !== generation) return;
     if (retryable(e)) { setNet('offline'); scheduleLoadRetry(); }
-    else if (e.kind === 'auth') setNet('auth');
+    else if (e.kind === 'auth' || e.kind === 'perm') setNet('auth', e.message);
     else if (e.kind === 'board' || (e.notFound && e.path?.[0] === 'node')) { data = null; store.del(LS.cache); showBoardProblem(e.kind === 'board' ? e.message : 'Доска не найдена или к ней нет доступа. Выбери другую доску.'); }
     else toast(e.message || 'Не удалось загрузить доску');
   } finally {
@@ -1308,7 +1309,7 @@ async function mutateNow(apply, rollback, run) {
     rollback();
     persistRender();
     toast(retryable(e) ? 'Нет связи — повтори, когда появится сеть' : e.message);
-    if (e.kind === 'auth') setNet('auth');
+    if (e.kind === 'auth' || e.kind === 'perm') setNet('auth', e.message);
     return false;
   }
 }
@@ -1497,10 +1498,9 @@ function flush() {
       catch (e) {
         if (gen !== generation) return;
         if (e.kind === 'network') { setNet('offline'); scheduleRetry(); return; }
-        if (e.kind === 'auth') { setNet('auth'); return; }
-        if (e.kind !== 'gql' && Date.now() - (op.transientSince ??= Date.now()) < MAX_TRANSIENT_MS) {
+        if (e.kind === 'auth' || e.kind === 'perm') { setNet('auth', e.message); return; }
+        if (e.kind === 'transient' && Date.now() - (op.transientSince ??= Date.now()) < MAX_TRANSIENT_MS) {
           store.set(LS.queue, queue);
-          if (e.kind === 'http') toast(e.message + ' — повторю позже');
           setNet('offline');
           scheduleRetry();
           return;
@@ -1532,16 +1532,24 @@ function flush() {
   return flushing;
 }
 
+const MAX_RETRY_DELAY_MS = 5 * 60e3;
+const MAX_AUTO_RETRIES = 16;
+let retryAttempts = 0;
+let loadRetryAttempts = 0;
+const backoff = n => Math.min(RETRY_MS * 2 ** n, MAX_RETRY_DELAY_MS);
+
 function scheduleRetry() {
   clearTimeout(retryTimer);
-  retryTimer = setTimeout(() => { retryTimer = null; flush(); }, RETRY_MS);
+  if (retryAttempts >= MAX_AUTO_RETRIES) return;
+  retryTimer = setTimeout(() => { retryTimer = null; flush(); }, backoff(retryAttempts++));
 }
 
-function setNet(state) {
+function setNet(state, message) {
+  if (state === 'ok') { retryAttempts = 0; loadRetryAttempts = 0; }
   if (netState === state) return updateNet();
   netState = state;
   updateNet();
-  if (state === 'auth') toast('GitHub не принимает токен — введи новый');
+  if (state === 'auth') toast(message || 'GitHub не принимает токен — введи новый');
 }
 
 function updateNet() {
@@ -1590,7 +1598,7 @@ function openReauth({ back = null } = {}) {
   input.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
   openSheet(h('div', {},
     h('h2', { text: 'Новый токен' }),
-    h('p', { class: 'muted', text: queue.length ? `GitHub перестал принимать токен. Несохранённые изменения (${queue.length}) никуда не делись — они отправятся с новым токеном.` : 'GitHub перестал принимать токен — скорее всего, истёк срок. Создай новый с правами repo и project.' }),
+    h('p', { class: 'muted', text: queue.length ? `GitHub не принимает токен или у него не хватает прав. Несохранённые изменения (${queue.length}) никуда не делись — они отправятся с новым токеном.` : 'GitHub не принимает токен или у него не хватает прав — скорее всего, истёк срок. Создай новый с правами repo и project.' }),
     h('a', { class: 'btn wide', href: TOKEN_URL, target: '_blank', rel: 'noopener' }, 'Создать токен на GitHub'),
     input, save), null, { back });
   input.focus();
@@ -1880,7 +1888,7 @@ $('#groupBtn').addEventListener('click', () => data && openView());
 $('#settingsBtn').addEventListener('click', openSettings);
 $('#searchBtn').addEventListener('click', () => data && openSearch());
 $('#netBadge').addEventListener('click', onBadge);
-window.addEventListener('online', () => { flush(); load(); });
+window.addEventListener('online', () => { retryAttempts = 0; loadRetryAttempts = 0; flush(); load(); });
 $('#sheetWrap').addEventListener('click', e => { if (e.target.id === 'sheetWrap' && $('#sheetWrap').classList.contains('open')) closeSheet(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#sheetWrap').classList.contains('open')) closeSheet(); });
 $('#toast').addEventListener('touchstart', () => clearTimeout(toastTimer), { passive: true });
