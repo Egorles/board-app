@@ -37,7 +37,11 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
     await page.tap('#sheet .copy-link');
     await wait(300);
     check(`${scheme}: copy link button copies the issue URL`, (await page.evaluate(() => navigator.clipboard.readText())) === 'https://github.com/' && /Ссылка скопирована/.test(await page.textContent('#toast')));
-    const qa = await page.$$eval('#sheet .qa', b => b.map(x => x.textContent));
+    check(`${scheme}: session row shows short id`, (await page.textContent('#sheet .session-link')) === 'Сессия 11111111');
+    await page.tap('#sheet .session-link');
+    await wait(300);
+    check(`${scheme}: session row copies session id`, (await page.evaluate(() => navigator.clipboard.readText())) === 'local_11111111-2222-4333-8444-555555555555');
+        const qa = await page.$$eval('#sheet .qa', b => b.map(x => x.textContent));
     check(`${scheme}: quick actions Выполнено / Pause / Backlog`, qa.join('|') === 'Выполнено|Pause|Backlog', qa.join('|'));
     const lines = await page.$$eval('#sheet .chip-line .chips', cs => cs.map(c => ({ wrap: getComputedStyle(c).flexWrap, h: c.getBoundingClientRect().height })));
     check(`${scheme}: task sheet status and epic chips each on one scrollable line`, lines.length === 2 && lines.every(l => l.wrap === 'nowrap' && l.h <= 44), JSON.stringify(lines));

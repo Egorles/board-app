@@ -133,6 +133,7 @@ const ITEMS_Q = `query($id:ID!,$after:String){node(id:$id){... on ProjectV2{titl
     nodes{id isArchived
       fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{optionId}}
       proj:fieldValueByName(name:"${PROJECT_FIELD}"){... on ProjectV2ItemFieldSingleSelectValue{optionId}}
+      cs:fieldValueByName(name:"Session id"){... on ProjectV2ItemFieldTextValue{text}}
       content{__typename ... on Issue{id number title body state url createdAt parent{id number title} subIssuesSummary{total completed}}}}}}}}`;
 
 const M = {
@@ -169,7 +170,7 @@ async function load() {
     let after = null, meta = null;
     const items = [];
     do {
-      const p = (await gql(ITEMS_Q, { id: project.id, after }, { optionalFields: ['pf'] })).node;
+      const p = (await gql(ITEMS_Q, { id: project.id, after }, { optionalFields: ['pf', 'cs'] })).node;
       meta ||= p;
       for (const n of p.items.nodes) {
         const c = n.content;
@@ -178,6 +179,7 @@ async function load() {
           itemId: n.id, id: c.id, number: c.number, title: c.title, body: c.body || '', state: c.state, url: c.url, createdAt: c.createdAt,
           status: n.fieldValueByName?.optionId ?? null,
           project: n.proj?.optionId ?? null,
+          session: n.cs?.text || null,
           parent: c.parent ? { id: c.parent.id, number: c.parent.number, title: c.parent.title } : null,
           subs: c.subIssuesSummary?.total ? { total: c.subIssuesSummary.total, completed: c.subIssuesSummary.completed } : null,
         });
@@ -811,7 +813,20 @@ function subtasksBlock(it, body) {
   return h('div', { class: 'subtasks' }, head, note, list, addRow, h('div', { class: 'sub-actions' }, openAdd, splitBtn));
 }
 
-async function copyLink(url) {
+const SESSION_ID = /^(local_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function sessionInfo(value) {
+  const ids = (value || '').split('|').map(x => x.trim()).filter(x => SESSION_ID.test(x));
+  const app = ids.find(x => x.startsWith('local_'));
+  const cli = ids.find(x => !x.startsWith('local_'));
+  if (!app && !cli) return null;
+  return {
+    short: (app || cli).replace(/^local_/, '').slice(0, 8),
+    id: app || cli,
+  };
+}
+
+async function copyLink(url, message = 'Ссылка скопирована') {
   if (!url) return;
   try {
     await navigator.clipboard.writeText(url);
@@ -823,7 +838,7 @@ async function copyLink(url) {
     document.execCommand('copy');
     ta.remove();
   }
-  toast('Ссылка скопирована');
+  toast(message);
 }
 
 function openTask(it) {
@@ -848,6 +863,7 @@ function openTask(it) {
   const proj = epicKey(it) !== NO_EPIC ? epicKey(it) : null;
   const meta = [it.number ? `#${it.number}` : 'Сохраняется…', proj ? epicTitle(proj) : null].filter(Boolean).join(' · ');
   const parentItem = it.parent ? data.items.find(x => keyOf(x) === it.parent.id) : null;
+  const session = sessionInfo(it.session);
   const statusChips = chipGroup(statusOptions(), it.status, id => { if (id !== it.status) { setStatus(it, id); toast(`Перенесено в ${statusName(id)}`); } });
   const epicChips = chipGroup(epicOptions().map(o => ({ ...o, swatch: true })), epicKey(it), id => setEpic(it, id === NO_EPIC ? null : id));
   openSheet(h('div', { class: 'task' },
@@ -855,6 +871,8 @@ function openTask(it) {
       h('span', { class: 'sh-meta' }, proj ? swatch(proj) : null, meta),
       h('button', { class: 'icon-btn copy-link', 'aria-label': 'Скопировать ссылку на задачу', disabled: it.url ? null : true, onclick: () => copyLink(it.url) }, icon('link', 20)),
       h('button', { class: 'link-btn', onclick: () => closeSheet() }, 'Закрыть')),
+    session ? h('button', { class: 'parent-link session-link', 'aria-label': 'Скопировать номер сессии', onclick: () => copyLink(session.id, 'Номер сессии скопирован') },
+      icon('link', 15), h('span', { text: `Сессия ${session.short}` })) : null,
     it.parent ? h('button', { class: 'parent-link', disabled: parentItem ? null : true, onclick: () => { closeSheet(); openTask(parentItem); } },
       icon('sub', 15), h('span', { text: `Часть задачи «${it.parent.title}»` })) : null,
     title,
