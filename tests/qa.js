@@ -224,6 +224,23 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
     await ctx.close();
   }
 
+  {
+    const { ctx, page, wait, calls } = await fresh();
+    await page.evaluate(() => localStorage.setItem('mock.lateItem', '1'));
+    const toasts = [];
+    await page.exposeFunction('__toast', t => toasts.push(t));
+    await page.evaluate(() => new MutationObserver(() => window.__toast(document.getElementById('toast').textContent)).observe(document.getElementById('toast'), { childList: true, subtree: true }));
+    await page.tap('#fab'); await wait(300);
+    await page.fill('#sheet .new-title', 'Поздно на доске');
+    await page.tap('#sheet .add-btn'); await wait(4000);
+    const place = (await calls()).find(c => !c.q.startsWith('FAILED') && c.q.includes('s:updateProjectV2ItemFieldValue'));
+    check('create survives GitHub adding the issue to the board late', !!place && !!place.variables.i && place.variables.setStatus, toasts.join(' / '));
+    check('no "not created" toast when the issue exists', !toasts.some(t => /не создалась/.test(t)), toasts.join(' / '));
+    check('late-board task stays in the list', await page.locator('.row:has-text("Поздно на доске")').count() === 1);
+    await page.evaluate(() => { localStorage.removeItem('mock.lateItem'); closeSheet(); }); await wait(400);
+    await ctx.close();
+  }
+
   check('no page errors', errors.length === 0, errors.join('; '));
   console.log(results.join('\n'));
   await browser.close();

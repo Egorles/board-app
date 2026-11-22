@@ -20,7 +20,8 @@
     if (q.includes('issues(last:30')) return { node: { issues: { nodes: created } } };
     if (q.includes('createIssue(') && !q.includes('projectV2Ids')) { n++; return { createIssue: { issue: { id: 'S' + n, number: n, title: v.t, url: 'https://github.com/', state: 'OPEN' } } }; }
     if (q.includes('createProjectV2Field')) return { createProjectV2Field: { projectV2Field: { id: 'PF', options: v.o.map((o, i) => ({ id: 'new' + i, ...o })) } } };
-    if (q.includes('createIssue(')) { n++; const issue = { id: 'I' + n, number: n, title: v.t, url: 'https://github.com/', createdAt: new Date().toISOString(), projectItems: { nodes: [{ id: 'PVTI' + n, project: { id: 'P1' } }] } }; created.push(issue); return { createIssue: { issue } }; }
+    if (q.includes('createIssue(')) { n++; const late = localStorage.getItem('mock.lateItem'); const item = { id: 'PVTI' + n, project: { id: 'P1' } }; const issue = { id: 'I' + n, number: n, title: v.t, url: 'https://github.com/', createdAt: new Date().toISOString(), projectItems: { nodes: late ? [] : [item] } }; created.push(issue); if (late) setTimeout(() => issue.projectItems.nodes.push(item), 300); return { createIssue: { issue: JSON.parse(JSON.stringify(issue)) } }; }
+    if (q.includes('... on Issue{id number url projectItems')) return { node: created.find(x => x.id === v.i) || null };
     if (q.includes('updateProjectV2Field(')) return { updateProjectV2Field: { projectV2Field: { options: v.o.map((o, i) => ({ id: o.id || 'new' + i, name: o.name, color: o.color, description: o.description })) } } };
     if (q.includes('addProjectV2ItemById')) return { addProjectV2ItemById: { item: { id: 'PVTI' + n } } };
     return {};
@@ -37,6 +38,10 @@
         localStorage.setItem('mock.failPlace', String(failPlace - 1));
         window.__calls.push({ q: 'FAILED ' + query.replace(/\s+/g, ' '), variables, auth });
         return new Response(JSON.stringify({ errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to ProjectV2Item' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (localStorage.getItem('mock.lateItem') && query.includes('addProjectV2ItemById')) {
+        window.__calls.push({ q: 'FAILED ' + query.replace(/\s+/g, ' '), variables, auth });
+        return new Response(JSON.stringify({ data: { addProjectV2ItemById: null }, errors: [{ type: 'UNPROCESSABLE', message: 'Content already exists in this project' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       window.__calls.push({ q: query.replace(/\s+/g, ' '), variables, auth });
       await new Promise(r => setTimeout(r, 250));

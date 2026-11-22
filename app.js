@@ -1387,14 +1387,14 @@ const isTemp = id => typeof id === 'string' && id.startsWith('tmp-');
 async function execOp(op) {
   if (op.type === 'create') {
     if (!data.repoId) throw fail('К доске не привязан репозиторий — привяжи его в настройках доски на GitHub', 'gql');
-    let issue = op.attempted ? await findCreatedIssue(op) : null;
+    let issue = op.created || (op.attempted ? await findCreatedIssue(op) : null);
     if (!issue) {
       op.attempted = true;
       store.set(LS.queue, queue);
       issue = (await gql(M.create, { r: data.repoId, t: op.title, b: op.body || null, par: null, p: project.id })).createIssue.issue;
     }
-    let itemId = issue.projectItems?.nodes.find(n => n.project.id === project.id)?.id;
-    if (!itemId) itemId = (await gql(M.addItem, { p: project.id, c: issue.id })).addProjectV2ItemById.item.id;
+    if (!op.created) { op.created = { id: issue.id, number: issue.number, url: issue.url }; store.set(LS.queue, queue); }
+    const itemId = await boardItemFor(issue);
     op.real = { itemId, id: issue.id, number: issue.number, url: issue.url };
     const optionId = op.statusId && op.statusId !== NO_STATUS ? op.statusId : null;
     const projectId = op.project && data.projectFieldId ? op.project : null;
@@ -1462,6 +1462,24 @@ async function findCreatedIssue(op) {
   return nodes.find(n => n.title === op.title && Date.parse(n.createdAt) >= since) || null;
 }
 
+const ISSUE_ITEMS_Q = `query($i:ID!){node(id:$i){... on Issue{id number url projectItems(first:10){nodes{id project{id}}}}}}`;
+const itemOnBoard = issue => issue?.projectItems?.nodes.find(n => n.project.id === project.id)?.id;
+
+async function boardItemFor(issue) {
+  for (let attempt = 0; ; attempt++) {
+    const found = itemOnBoard(issue);
+    if (found) return found;
+    try {
+      return (await gql(M.addItem, { p: project.id, c: issue.id })).addProjectV2ItemById.item.id;
+    } catch (e) {
+      if (e.kind !== 'gql') throw e;
+      if (attempt >= PLACE_RETRY_MS.length) throw Object.assign(e, { kind: 'transient' });
+      await sleep(PLACE_RETRY_MS[attempt]);
+      issue = (await gql(ISSUE_ITEMS_Q, { i: issue.id })).node || issue;
+    }
+  }
+}
+
 async function findCreatedSub(op) {
   const nodes = (await gql(M.subs, { i: op.parent })).node?.subIssues?.nodes || [];
   return nodes.find(n => n.title === op.title) || null;
@@ -1515,8 +1533,11 @@ function flush() {
           data.items = data.items.filter(x => x.itemId !== op.tmp);
           queue = queue.filter(q => q.item !== op.tmp && q.after !== op.tmp && q.parent !== op.tmp);
           store.set(LS.queue, queue);
-          newTaskDraft = { title: op.title, body: op.body || '' };
-          toast(`Задача «${op.title}» не создалась: ${e.message}. Текст сохранён в окне новой задачи`);
+          if (op.created) toast(`Задача «${op.title}» создана, но не попала на доску — проверь её на GitHub`);
+          else {
+            newTaskDraft = { title: op.title, body: op.body || '' };
+            toast(`Задача «${op.title}» не создалась: ${e.message}. Текст сохранён в окне новой задачи`);
+          }
         } else toast(op.type === 'place' ? 'Задача создана, но статус не сохранился — выбери его ещё раз' : 'Не сохранилось: ' + e.message);
         reload = true;
         continue;
