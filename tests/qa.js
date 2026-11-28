@@ -241,6 +241,46 @@ const check = (name, ok, extra = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${
     await ctx.close();
   }
 
+  {
+    const { ctx, page, touch, wait, box, calls } = await fresh();
+    const dragTo = async (rowSel, target) => {
+      const b = await box(rowSel);
+      const x = b.x + b.width / 2, y = b.y + b.height / 2;
+      await touch('touchStart', x, y); await wait(520);
+      const t = await target();
+      for (let i = 1; i <= 12; i++) { await touch('touchMove', x + (t.x - x) * i / 12, y + (t.y - y) * i / 12); await wait(30); }
+      await wait(150);
+      const marked = await page.evaluate(() => !!document.querySelector('.drop-target') || !document.querySelector('.drop-line')?.hidden);
+      await touch('touchEnd'); await wait(500);
+      return marked;
+    };
+    const statusOps = async () => (await calls()).filter(c => c.q.includes('singleSelectOptionId') && !c.q.includes('s:update')).map(c => c.variables.o);
+    const center = r => ({ x: r.x + r.width / 2, y: r.y + r.height / 2 });
+
+    const tabMarked = await dragTo('.row:has-text("Помыть окна")', async () => center(await box('.tab[data-id="o1"]')));
+    await wait(800);
+    check('drag onto a status tab highlights it', tabMarked);
+    check('drop onto a status tab changes the status', (await statusOps()).includes('o1'), JSON.stringify(await statusOps()));
+    check('task left the current tab after tab drop', await page.locator('#list .row:has-text("Помыть окна")').count() === 0);
+    check('tab drop offers undo', /Отменить/.test(await page.textContent('#toast')));
+
+    await page.evaluate(() => setView('epic', 'E1')); await wait(500);
+    const placeholderMarked = await dragTo('.row:has-text("Записаться к стоматологу")', async () => center(await box('.group.drop-only[data-key="st:o0"] .group-head')));
+    await wait(800);
+    check('empty statuses appear as drop targets while dragging', placeholderMarked);
+    check('drop onto an empty status group sets that status', (await statusOps()).includes('o0'), JSON.stringify(await statusOps()));
+    check('drop-only groups are gone after the drop', await page.locator('.drop-only').count() === 0);
+    check('moved task shows under its new status', await page.locator('.group[data-key="st:o0"] .row:has-text("Записаться к стоматологу")').count() === 1);
+
+    const before = (await calls()).length;
+    await dragTo('.row:has-text("Оплатить налоги")', async () => { const r = await box('.group[data-key="st:o0"] .row'); return { x: r.x + r.width / 2, y: r.y + 6 }; });
+    await wait(800);
+    const after = (await calls()).slice(before);
+    check('drop between rows of another status sets status and position', after.some(c => c.variables.o === 'o0') && after.some(c => c.q.includes('updateProjectV2ItemPosition')), after.map(c => c.q.slice(0, 40)).join(' / '));
+    check('dropped task lands above the existing one', (await page.$$eval('.group[data-key="st:o0"] .rtt', r => r.map(x => x.textContent))).join('|') === 'Оплатить налоги|Записаться к стоматологу');
+    await ctx.close();
+  }
+
   check('no page errors', errors.length === 0, errors.join('; '));
   console.log(results.join('\n'));
   await browser.close();

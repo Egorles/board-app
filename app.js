@@ -356,14 +356,35 @@ function groupSection(key, head, its, showEpic, more) {
 function statusSections() {
   const inTab = data.items.filter(i => statusKey(i) === tab);
   if (!grouped) return inTab.length ? [h('section', { class: 'group flat' }, h('div', { class: 'rows' }, inTab.map(it => rowEl(it, true))))] : [];
-  const groups = [...data.epics.map(e => ({ key: e.id, title: e.title })), { key: NO_EPIC, title: 'Без проекта' }];
-  return groups.map(g => {
+  return epicGroups().map(g => {
     const its = inTab.filter(i => epicKey(i) === g.key);
     if (!its.length) return null;
     const epic = data.epics.find(e => e.id === g.key);
-    return groupSection(g.key, [swatch(g.key), h('span', { class: 'gt', text: g.title })], its, false,
+    return groupSection(g.key, epicGroupHead(g), its, false,
       epic ? h('button', { class: 'gh-more', 'aria-label': `Проект «${epic.title}»: редактировать`, onclick: () => openEpic(epic) }, icon('more')) : null);
   }).filter(Boolean);
+}
+
+const epicGroups = () => [...data.epics.map(e => ({ key: e.id, title: e.title })), { key: NO_EPIC, title: 'Без проекта' }];
+const epicGroupHead = g => [swatch(g.key), h('span', { class: 'gt', text: g.title })];
+const statusGroupHead = s => [h('span', { class: 'dot', style: `--c:${s.color ? optionColor(s.color) : 'var(--muted)'}` }), h('span', { class: 'gt', text: s.name })];
+
+function dropGroups() {
+  if (view === 'epic') return data.statuses.map(s => ({ key: 'st:' + s.id, head: statusGroupHead(s), name: s.name }));
+  return grouped ? epicGroups().map(g => ({ key: g.key, head: epicGroupHead(g), name: g.title })) : [];
+}
+
+function addDropPlaceholders() {
+  const list = $('#list');
+  const shown = new Map([...list.querySelectorAll('.group[data-key]')].map(g => [g.dataset.key, g]));
+  let next = null;
+  for (const g of dropGroups().reverse()) {
+    if (shown.has(g.key)) { next = shown.get(g.key); continue; }
+    const el = h('section', { class: 'group collapsed drop-only', 'data-key': g.key },
+      h('div', { class: 'group-head' }, h('span', { class: 'gh-toggle' }, h('span', { class: 'chev' }, icon('chevron', 16)), ...g.head, h('span', { class: 'n', text: 0 }))));
+    next ? list.insertBefore(el, next) : list.append(el);
+    next = el;
+  }
 }
 
 function epicSections() {
@@ -377,7 +398,7 @@ function epicSections() {
   const sections = statuses.map(s => {
     const its = kids.filter(k => statusKey(k) === s.id);
     if (!its.length) return null;
-    return groupSection('st:' + s.id, [h('span', { class: 'dot', style: `--c:${s.color ? optionColor(s.color) : 'var(--muted)'}` }), h('span', { class: 'gt', text: s.name })], its, false, null);
+    return groupSection('st:' + s.id, statusGroupHead(s), its, false, null);
   }).filter(Boolean);
   if (!kids.length) return [bar, h('div', { class: 'empty' },
     h('p', { class: 'empty-title', text: `В «${epic.title}» пока нет задач` }),
@@ -474,7 +495,7 @@ function bindRowSwipe(wrap, row, it, isDone) {
   }, { passive: true });
   row.addEventListener('touchmove', e => {
     const t = e.touches[0];
-    if (drag?.wrap === wrap) { e.preventDefault(); drag.lastY = t.clientY; updateDrag(); return; }
+    if (drag?.wrap === wrap) { e.preventDefault(); drag.lastY = t.clientY; drag.lastX = t.clientX; updateDrag(); return; }
     if (axis === 'edge') return;
     const mx = t.clientX - x0, my = t.clientY - y0;
     if (!axis) {
@@ -524,29 +545,81 @@ function bindRowSwipe(wrap, row, it, isDone) {
 
 function startDrag(wrap, it, y) {
   const container = wrap.parentElement;
+  const canLeave = view === 'status' || dropGroups().length > 1;
+  if (container.children.length < 2 && !canLeave) return;
+  const before = wrap.getBoundingClientRect().top;
+  addDropPlaceholders();
+  const shift = wrap.getBoundingClientRect().top - before;
+  if (shift) window.scrollBy(0, shift);
   const wraps = [...container.children];
   const from = wraps.indexOf(wrap);
-  if (wraps.length < 2) return;
+  const sy = window.scrollY;
   const rects = wraps.map(w => w.getBoundingClientRect());
+  const groups = [...$('#list').querySelectorAll('.group[data-key]')].map(section => {
+    const r = section.getBoundingClientRect();
+    const box = section.querySelector(':scope > .rows');
+    const rows = box ? [...box.children].filter(w => w !== wrap).map(w => { const b = w.getBoundingClientRect(); return { top: b.top + sy, bottom: b.bottom + sy, mid: b.top + sy + b.height / 2 }; }) : [];
+    return { key: section.dataset.key, section, top: r.top + sy, bottom: r.bottom + sy, rows, box: box?.getBoundingClientRect() };
+  });
   drag = {
-    wrap, it, container, wraps, from, to: from, y0: y, lastY: y, scroll0: window.scrollY,
-    height: rects[from].height, mids: rects.map(r => r.top + r.height / 2 + window.scrollY),
+    wrap, it, container, wraps, from, to: from, y0: y, lastY: y, lastX: null, scroll0: sy, target: null,
+    groups, home: groups.find(g => g.section.contains(wrap)) || null,
+    height: rects[from].height, mids: rects.map(r => r.top + r.height / 2 + sy),
     minDy: rects[0].top - rects[from].top, maxDy: rects.at(-1).bottom - rects[from].bottom,
+    line: h('div', { class: 'drop-line', hidden: true }),
   };
+  document.body.append(drag.line);
   container.classList.add('sorting');
   wrap.classList.add('lifted');
   root.classList.add('sorting');
   autoScroll();
 }
 
+function tabUnder(d) {
+  if (view !== 'status' || d.lastX == null) return null;
+  const bar = $('#tabs').getBoundingClientRect();
+  if (d.lastY < bar.top || d.lastY > bar.bottom) return null;
+  const el = document.elementFromPoint(d.lastX, d.lastY)?.closest('#tabs .tab');
+  return el && el.dataset.id !== tab ? el : null;
+}
+
+function groupAt(d, y) {
+  if (!d.groups.length) return null;
+  let found = d.groups[0];
+  for (const g of d.groups) if (g.top <= y) found = g;
+  return found;
+}
+
+function clearDropMarks(d) {
+  d.line.hidden = true;
+  document.querySelectorAll('.drop-target').forEach(el => el.classList.remove('drop-target'));
+}
+
 function updateDrag() {
   const d = drag;
   if (!d) return;
   const raw = d.lastY - d.y0 + window.scrollY - d.scroll0;
+  const center = d.mids[d.from] + raw;
+  clearDropMarks(d);
+  const overTab = tabUnder(d);
+  const g = overTab ? null : groupAt(d, center);
+  if (overTab || (g && d.home && g !== d.home)) {
+    d.wraps.forEach((w, i) => { if (i !== d.from) w.style.transform = ''; });
+    d.wrap.style.transform = `translateY(${raw}px) scale(1.02)`;
+    d.to = d.from;
+    if (overTab) { overTab.classList.add('drop-target'); d.target = { tab: overTab.dataset.id }; return; }
+    const index = g.rows.filter(r => r.mid < center).length;
+    d.target = { key: g.key, index };
+    if (!g.rows.length || !g.box) { g.section.classList.add('drop-target'); return; }
+    const y = index === 0 ? g.rows[0].top : g.rows[index - 1].bottom;
+    Object.assign(d.line.style, { top: `${y - 1.5}px`, left: `${g.box.left + window.scrollX}px`, width: `${g.box.width}px` });
+    d.line.hidden = false;
+    return;
+  }
+  d.target = null;
   const dy = Math.max(d.minDy, Math.min(d.maxDy, raw));
   d.wrap.style.transform = `translateY(${dy}px) scale(1.02)`;
-  const center = d.mids[d.from] + dy;
-  d.to = raw <= d.minDy ? 0 : raw >= d.maxDy ? d.wraps.length - 1 : d.mids.filter((m, i) => i !== d.from && m < center).length;
+  d.to = raw <= d.minDy ? 0 : raw >= d.maxDy ? d.wraps.length - 1 : d.mids.filter((m, i) => i !== d.from && m < d.mids[d.from] + dy).length;
   d.wraps.forEach((w, i) => {
     if (i === d.from) return;
     const shift = d.from < d.to && i > d.from && i <= d.to ? -d.height : d.from > d.to && i >= d.to && i < d.from ? d.height : 0;
@@ -559,10 +632,14 @@ function autoScroll(now = performance.now()) {
   if (!d) return;
   const dt = Math.min(50, now - (d.lastFrame ?? now));
   d.lastFrame = now;
-  const top = $('#top').offsetHeight + 40, bottom = window.innerHeight - 70;
-  const dir = d.lastY < top ? -1 : d.lastY > bottom ? 1 : 0;
+  const header = $('#top').offsetHeight;
+  const top = header + 40, bottom = window.innerHeight - 70;
+  const bar = $('#tabs').getBoundingClientRect();
+  const inTabs = view === 'status' && d.lastX != null && d.lastY >= bar.top && d.lastY <= bar.bottom && !!tabUnder(d);
+  const dir = inTabs ? 0 : d.lastY < top ? -1 : d.lastY > bottom ? 1 : 0;
   const raw = d.lastY - d.y0 + window.scrollY - d.scroll0;
-  const blocked = (dir < 0 && raw <= d.minDy) || (dir > 0 && raw >= d.maxDy);
+  const free = !!d.home && d.groups.length > 1;
+  const blocked = !free && ((dir < 0 && raw <= d.minDy) || (dir > 0 && raw >= d.maxDy));
   if (dir && !blocked && dt > 0) { window.scrollBy(0, dir * AUTOSCROLL_SPEED * dt); updateDrag(); }
   requestAnimationFrame(autoScroll);
 }
@@ -571,12 +648,42 @@ function endDrag(cancelled = false) {
   const d = drag;
   drag = null;
   if (!d) return;
+  clearDropMarks(d);
+  d.line.remove();
   d.wraps.forEach(w => { w.style.transform = ''; });
   d.wrap.classList.remove('lifted');
   d.container.classList.remove('sorting');
   root.classList.remove('sorting');
-  if (!cancelled && d.to !== d.from) placeAt(d.it, d.to);
+  $('#list').querySelectorAll('.drop-only').forEach(el => el.remove());
+  if (cancelled) return flushPendingRender();
+  if (d.target?.tab) moveToStatusTab(d.it, d.target.tab);
+  else if (d.target && d.target.key !== d.home?.key) moveToGroup(d.it, d.target.key, d.target.index);
+  else if (d.to !== d.from) placeAt(d.it, d.to);
   flushPendingRender();
+}
+
+function groupFields(it) {
+  return { status: it.status ?? null, project: it.project ?? null };
+}
+
+function restoreFields(it, prev) {
+  setStatus(it, prev.status);
+  setEpic(it, prev.project);
+}
+
+function moveToGroup(it, key, index) {
+  const prev = groupFields(it);
+  const target = dropGroups().find(g => g.key === key);
+  if (key.startsWith('st:')) setStatus(it, key.slice(3));
+  else setEpic(it, key === NO_EPIC ? null : key);
+  placeAt(it, index);
+  toast(`Перенесено в «${target?.name ?? ''}»`, { action: 'Отменить', onAction: () => restoreFields(it, prev) });
+}
+
+function moveToStatusTab(it, statusId) {
+  const prev = groupFields(it);
+  setStatus(it, statusId === NO_STATUS ? null : statusId);
+  toast(`Перенесено в «${statusId === NO_STATUS ? 'Без статуса' : statusName(statusId)}»`, { action: 'Отменить', onAction: () => restoreFields(it, prev) });
 }
 
 function completeWithUndo(it) {
