@@ -1,3 +1,5 @@
 node_modules/
 tests/out/
 .impeccable/
+.claude/
+.codex/
